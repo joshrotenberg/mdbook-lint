@@ -242,11 +242,7 @@ impl MD044 {
         // 2. Check for markdown link URLs [text](url)
         // find_markdown_link_url already checks if the position is within the URL
         // and returns Some only if it is, so we just need to check if it found a match
-        if self.find_markdown_link_url(line, pos).is_some() {
-            return true;
-        }
-
-        false
+        self.find_markdown_link_url(line, pos).is_some()
     }
 
     /// Find the start of a URL that contains the given position

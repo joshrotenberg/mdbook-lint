@@ -168,11 +168,7 @@ impl MDBOOK008 {
         }
 
         // Check if it's a named anchor (identifier-like)
-        if Self::is_valid_anchor_name(spec) {
-            return true;
-        }
-
-        false
+        Self::is_valid_anchor_name(spec)
     }
 
     /// Check if a string is a valid anchor name

@@ -231,11 +231,7 @@ impl MDBOOK012 {
 
         // Check if it's a named anchor (identifier-like: alphanumeric + underscore, starts with letter/underscore)
         // mdBook supports named anchors like :main, :example, :my_function
-        if Self::is_valid_anchor_name(spec) {
-            return true;
-        }
-
-        false
+        Self::is_valid_anchor_name(spec)
     }
 
     /// Check if a string is a valid anchor name
