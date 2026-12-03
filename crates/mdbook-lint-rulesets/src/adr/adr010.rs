@@ -3,7 +3,7 @@
 //! Validates that ADRs with "superseded" status include a reference to the
 //! ADR that supersedes them.
 
-use crate::adr::format::{AdrFormat, detect_format, is_adr_document};
+use crate::adr::format::is_adr_document;
 use crate::adr::frontmatter::parse_frontmatter;
 use mdbook_lint_core::rule::{CollectionRule, RuleCategory, RuleMetadata};
 use mdbook_lint_core::violation::Severity;
@@ -52,18 +52,20 @@ impl Adr010 {
     }
 
     /// Extract status from document
+    ///
+    /// A frontmatter `status` wins in any format, because a Nygard ADR can
+    /// carry its metadata in frontmatter too. Otherwise fall back to the
+    /// `## Status` section.
     fn extract_status(document: &Document) -> Option<String> {
-        let format = detect_format(&document.content);
-
-        match format {
-            AdrFormat::Madr4 => parse_frontmatter(&document.content)
-                .and_then(|r| r.frontmatter)
-                .and_then(|fm| fm.status),
-            AdrFormat::Nygard | AdrFormat::Auto => STATUS_SECTION_REGEX
-                .captures(&document.content)
-                .and_then(|caps| caps.get(1))
-                .map(|m| m.as_str().to_string()),
-        }
+        parse_frontmatter(&document.content)
+            .and_then(|r| r.frontmatter)
+            .and_then(|fm| fm.status)
+            .or_else(|| {
+                STATUS_SECTION_REGEX
+                    .captures(&document.content)
+                    .and_then(|caps| caps.get(1))
+                    .map(|m| m.as_str().to_string())
+            })
     }
 
     /// Check if status indicates superseded
@@ -262,5 +264,42 @@ Decision here.
         let rule = Adr010;
         let violations = rule.check_collection(&docs).unwrap();
         assert_eq!(violations.len(), 1);
+    }
+
+    /// A Nygard ADR (Nygard headings) whose status lives only in frontmatter,
+    /// as `adrs --ng` writes it. Auto-detection classifies it as Nygard.
+    fn create_frontmatter_nygard_adr(status: &str, extra_content: &str) -> Document {
+        let content = format!(
+            "---\nnumber: 2\ntitle: Use Rust\ndate: 2024-01-15\nstatus: {status}\n---\n\n# 2. Use Rust\n\n## Context\n\nContext here.\n{extra_content}\n\n## Decision\n\nDecision here.\n\n## Consequences\n\nConsequences here.\n"
+        );
+        Document::new(content, PathBuf::from("adr/0002-use-rust.md")).unwrap()
+    }
+
+    #[test]
+    fn test_frontmatter_nygard_superseded_without_reference() {
+        let docs = vec![create_frontmatter_nygard_adr("superseded", "")];
+        let violations = Adr010.check_collection(&docs).unwrap();
+        assert_eq!(
+            violations.len(),
+            1,
+            "a frontmatter status must count for a Nygard ADR"
+        );
+    }
+
+    #[test]
+    fn test_frontmatter_nygard_superseded_with_reference() {
+        let docs = vec![create_frontmatter_nygard_adr(
+            "superseded",
+            "\nSuperseded by [3. Use MySQL](0003-use-mysql.md)",
+        )];
+        let violations = Adr010.check_collection(&docs).unwrap();
+        assert!(violations.is_empty());
+    }
+
+    #[test]
+    fn test_frontmatter_nygard_accepted() {
+        let docs = vec![create_frontmatter_nygard_adr("accepted", "")];
+        let violations = Adr010.check_collection(&docs).unwrap();
+        assert!(violations.is_empty());
     }
 }
