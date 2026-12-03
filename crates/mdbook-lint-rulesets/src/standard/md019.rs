@@ -2,9 +2,13 @@
 //!
 //! This rule checks for multiple spaces after hash characters in ATX style headings.
 //! Only one space should be used after the hash characters.
+//!
+//! Lines inside fenced or indented code blocks are not headings, so they are
+//! neither reported nor rewritten.
 
+use comrak::nodes::{AstNode, NodeValue};
 use mdbook_lint_core::error::Result;
-use mdbook_lint_core::rule::{Rule, RuleCategory, RuleMetadata};
+use mdbook_lint_core::rule::{AstRule, RuleCategory, RuleMetadata};
 use mdbook_lint_core::{
     Document,
     violation::{Fix, Severity, Violation},
@@ -13,7 +17,7 @@ use mdbook_lint_core::{
 /// Rule to check for multiple spaces after hash on ATX style headings
 pub struct MD019;
 
-impl Rule for MD019 {
+impl AstRule for MD019 {
     fn id(&self) -> &'static str {
         "MD019"
     }
@@ -34,15 +38,20 @@ impl Rule for MD019 {
         true
     }
 
-    fn check_with_ast<'a>(
-        &self,
-        document: &Document,
-        _ast: Option<&'a comrak::nodes::AstNode<'a>>,
-    ) -> Result<Vec<Violation>> {
+    fn check_ast<'a>(&self, document: &Document, ast: &'a AstNode<'a>) -> Result<Vec<Violation>> {
         let mut violations = Vec::new();
+        let code_block_lines = code_block_line_ranges(document, ast);
 
         for (line_number, line) in document.lines.iter().enumerate() {
             let line_num = line_number + 1; // Convert to 1-based line numbers
+
+            // Lines inside code blocks (shell comments, plain text) are not headings
+            if code_block_lines
+                .iter()
+                .any(|&(start, end)| line_num >= start && line_num <= end)
+            {
+                continue;
+            }
 
             // Check if this is an ATX-style heading (starts with #)
             // Skip shebang lines (#!/...)
@@ -100,6 +109,29 @@ impl Rule for MD019 {
 
         Ok(violations)
     }
+}
+
+/// Collect the 1-based, inclusive source line ranges of fenced and indented
+/// code blocks, translated back to document line numbers past any frontmatter.
+fn code_block_line_ranges<'a>(document: &Document, ast: &'a AstNode<'a>) -> Vec<(usize, usize)> {
+    let frontmatter_offset = document.frontmatter_ast_offset(ast);
+    document
+        .code_blocks(ast)
+        .into_iter()
+        .filter_map(|node| {
+            let data = node.data.borrow();
+            if !matches!(data.value, NodeValue::CodeBlock(_)) {
+                return None;
+            }
+            let pos = data.sourcepos;
+            (pos.start.line > 0 && pos.end.line > 0).then(|| {
+                (
+                    pos.start.line + frontmatter_offset,
+                    pos.end.line + frontmatter_offset,
+                )
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -290,10 +322,10 @@ Regular text.
         let rule = MD019;
         let violations = rule.check(&document).unwrap();
 
-        // Should detect multiple spaces even in indented headings
-        assert_eq!(violations.len(), 2);
-        assert_eq!(violations[0].line, 3);
-        assert_eq!(violations[1].line, 7);
+        // A four-space indent is an indented code block, not a heading;
+        // up to three spaces of indentation is still a heading.
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].line, 7);
     }
 
     #[test]
@@ -394,7 +426,7 @@ Regular text.
 
     #[test]
     fn test_md019_fix_preserves_indentation() {
-        let content = "    ##  Indented heading with multiple spaces\n";
+        let content = "   ##  Indented heading with multiple spaces\n";
         let document = Document::new(content.to_string(), PathBuf::from("test.md")).unwrap();
         let rule = MD019;
         let violations = rule.check(&document).unwrap();
@@ -405,7 +437,7 @@ Regular text.
         let fix = violations[0].fix.as_ref().unwrap();
         assert_eq!(
             fix.replacement,
-            Some("    ## Indented heading with multiple spaces\n".to_string())
+            Some("   ## Indented heading with multiple spaces\n".to_string())
         );
     }
 
@@ -448,5 +480,72 @@ Regular text.
             violations[5].fix.as_ref().unwrap().replacement,
             Some("###### Level 6".to_string())
         );
+    }
+
+    #[test]
+    fn test_md019_fenced_code_blocks_ignored() {
+        // Issue #520: shell comments and text lines in fenced code are not headings
+        let content = r#"# Title
+
+```bash
+#  indented comment
+echo hi
+```
+
+```text
+##  Not a heading
+```
+
+~~~
+###   Also not a heading
+~~~
+
+##  Real heading
+"#;
+        let document = Document::new(content.to_string(), PathBuf::from("test.md")).unwrap();
+        let violations = MD019.check(&document).unwrap();
+
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].line, 16);
+    }
+
+    #[test]
+    fn test_md019_indented_code_block_ignored() {
+        let content = "# Title\n\n    #  comment in indented code\n    ##  another\n\nText.\n";
+        let document = Document::new(content.to_string(), PathBuf::from("test.md")).unwrap();
+        let violations = MD019.check(&document).unwrap();
+
+        assert_eq!(violations.len(), 0);
+    }
+
+    #[test]
+    fn test_md019_unclosed_fence_ignored() {
+        // An unclosed fence runs to the end of the document
+        let content = "# Title\n\n```sh\n#  comment\n";
+        let document = Document::new(content.to_string(), PathBuf::from("test.md")).unwrap();
+        let violations = MD019.check(&document).unwrap();
+
+        assert_eq!(violations.len(), 0);
+    }
+
+    #[test]
+    fn test_md019_code_blocks_ignored_after_frontmatter() {
+        let content = r#"---
+title: Example
+---
+
+# Title
+
+```bash
+#  comment
+```
+
+##  Real heading
+"#;
+        let document = Document::new(content.to_string(), PathBuf::from("test.md")).unwrap();
+        let violations = MD019.check(&document).unwrap();
+
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].line, 11);
     }
 }
