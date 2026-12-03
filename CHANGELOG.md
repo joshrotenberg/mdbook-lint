@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.16.3] - 2026-12-03
+
+### Bug Fixes
+- *(adr)* Handle frontmatter Nygard ADRs in ADR001 and ADR010 ([#521](https://github.com/joshrotenberg/mdbook-lint/pull/521)) ([8d520ad](https://github.com/joshrotenberg/mdbook-lint/commit/8d520ad90b3e2ef77ac7c99b6d92bc30fcc5afc5))
+
+
+
 ## [0.16.2] - 2026-09-29
 
 ### Bug Fixes
