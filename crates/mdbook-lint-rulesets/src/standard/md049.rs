@@ -2,11 +2,12 @@
 //!
 //! This rule checks that emphasis markers (italics) use a consistent style throughout the document.
 
+use comrak::nodes::{AstNode, NodeValue};
 use mdbook_lint_core::error::Result;
-use mdbook_lint_core::rule::{Rule, RuleCategory, RuleMetadata};
+use mdbook_lint_core::rule::{AstRule, RuleCategory, RuleMetadata};
 use mdbook_lint_core::{
     Document,
-    violation::{Fix, Severity, Violation},
+    violation::{Fix, Position, Severity, Violation},
 };
 
 /// Rule to check emphasis style consistency
@@ -54,241 +55,31 @@ impl MD049 {
 
         rule
     }
+}
 
-    /// Find emphasis markers in a line and check for style violations
-    fn check_line_emphasis(
-        &self,
-        document: &Document,
-        line: &str,
-        line_number: usize,
-        expected_style: Option<EmphasisStyle>,
-    ) -> (Vec<Violation>, Option<EmphasisStyle>, Option<String>) {
-        let mut violations = Vec::new();
-        let mut detected_style = expected_style;
-        let mut fixed_line = None;
-        let mut line_chars = line.chars().collect::<Vec<char>>();
+/// The marker of the emphasis at these byte offsets in `line`
+///
+/// Returns `None` for markers that are part of a longer run, such as `***`. The parser
+/// can also report a wrong position, for example after an escaped pipe in a table, so
+/// the offsets are only trusted if they point at a pair of markers.
+fn emphasis_marker(line: &str, start: usize, end: usize) -> Option<char> {
+    let bytes = line.as_bytes();
+    let marker = *bytes.get(start)?;
+    let is_single = |pos: usize| {
+        bytes.get(pos) == Some(&marker)
+            && bytes.get(pos + 1) != Some(&marker)
+            && (pos == 0 || bytes[pos - 1] != marker)
+    };
+    let is_pair =
+        start < end && matches!(marker, b'*' | b'_') && is_single(start) && is_single(end);
+    is_pair.then_some(char::from(marker))
+}
 
-        // Get inline code span ranges to exclude from emphasis checking
-        let code_span_ranges = self.get_inline_code_spans(line);
-
-        // Find emphasis markers - look for single * or _ that aren't part of strong emphasis
-        let chars: Vec<char> = line.chars().collect();
-        let mut i = 0;
-        let mut replacements = Vec::new(); // Track replacements for fixing
-
-        while i < chars.len() {
-            // Skip if we're inside a code span
-            if self.is_inside_code_span(i, &code_span_ranges) {
-                i += 1;
-                continue;
-            }
-
-            if chars[i] == '*' || chars[i] == '_' {
-                let marker = chars[i];
-
-                // Skip if this is part of strong emphasis (** or __)
-                if i + 1 < chars.len() && chars[i + 1] == marker {
-                    i += 2;
-                    continue;
-                }
-
-                // Skip if preceded by strong emphasis marker
-                if i > 0 && chars[i - 1] == marker {
-                    i += 1;
-                    continue;
-                }
-
-                // Look for closing marker
-                if let Some(end_pos) =
-                    self.find_closing_emphasis_marker(&chars, i + 1, marker, &code_span_ranges)
-                {
-                    let current_style = if marker == '*' {
-                        EmphasisStyle::Asterisk
-                    } else {
-                        EmphasisStyle::Underscore
-                    };
-
-                    // Establish or check style consistency
-                    if let Some(ref expected) = detected_style {
-                        if *expected != current_style {
-                            let expected_marker = if *expected == EmphasisStyle::Asterisk {
-                                '*'
-                            } else {
-                                '_'
-                            };
-
-                            // Track replacements for fixing
-                            replacements.push((i, expected_marker));
-                            replacements.push((end_pos, expected_marker));
-
-                            // Create fix
-                            let mut fixed_chars = line_chars.clone();
-                            fixed_chars[i] = expected_marker;
-                            fixed_chars[end_pos] = expected_marker;
-                            let fixed_str: String = fixed_chars.iter().collect();
-
-                            let fix = Fix::line_replacement(
-                                format!(
-                                    "Change emphasis marker from '{}' to '{}'",
-                                    marker, expected_marker
-                                ),
-                                fixed_str,
-                                line_number,
-                                line,
-                                document.line_ending(line_number),
-                            );
-
-                            violations.push(self.create_violation_with_fix(
-                                format!(
-                                    "Emphasis style inconsistent - expected '{expected_marker}' but found '{marker}'"
-                                ),
-                                line_number,
-                                i + 1, // Convert to 1-based column
-                                Severity::Warning,
-                                fix,
-                            ));
-                        }
-                    } else {
-                        // First emphasis found - establish the style
-                        detected_style = Some(current_style);
-                    }
-
-                    i = end_pos + 1;
-                } else {
-                    i += 1;
-                }
-            } else {
-                i += 1;
-            }
-        }
-
-        // Apply all replacements to create fixed line
-        if !replacements.is_empty() {
-            for (pos, new_char) in replacements {
-                line_chars[pos] = new_char;
-            }
-            fixed_line = Some(line_chars.iter().collect());
-        }
-
-        (violations, detected_style, fixed_line)
-    }
-
-    /// Find the closing emphasis marker
-    fn find_closing_emphasis_marker(
-        &self,
-        chars: &[char],
-        start: usize,
-        marker: char,
-        code_span_ranges: &[(usize, usize)],
-    ) -> Option<usize> {
-        let mut i = start;
-
-        while i < chars.len() {
-            // Skip if we're inside a code span
-            if self.is_inside_code_span(i, code_span_ranges) {
-                i += 1;
-                continue;
-            }
-
-            if chars[i] == marker {
-                // Make sure this isn't part of strong emphasis
-                if i + 1 < chars.len() && chars[i + 1] == marker {
-                    i += 2;
-                    continue;
-                }
-                if i > 0 && chars[i - 1] == marker {
-                    i += 1;
-                    continue;
-                }
-                return Some(i);
-            }
-            i += 1;
-        }
-
-        None
-    }
-
-    /// Get inline code span ranges (backtick spans) in a line
-    fn get_inline_code_spans(&self, line: &str) -> Vec<(usize, usize)> {
-        let mut code_spans = Vec::new();
-        let chars: Vec<char> = line.chars().collect();
-        let mut i = 0;
-
-        while i < chars.len() {
-            if chars[i] == '`' {
-                // Count consecutive backticks
-                let mut backtick_count = 0;
-                let start = i;
-                while i < chars.len() && chars[i] == '`' {
-                    backtick_count += 1;
-                    i += 1;
-                }
-
-                // Look for matching closing backticks
-                let mut j = i;
-                while j < chars.len() {
-                    if chars[j] == '`' {
-                        // Count consecutive closing backticks
-                        let mut closing_count = 0;
-                        let _closing_start = j;
-                        while j < chars.len() && chars[j] == '`' {
-                            closing_count += 1;
-                            j += 1;
-                        }
-
-                        // If we found matching backticks, record the span
-                        if closing_count == backtick_count {
-                            code_spans.push((start, j - 1));
-                            i = j;
-                            break;
-                        }
-                    } else {
-                        j += 1;
-                    }
-                }
-
-                // If no closing backticks found, move past the opening backticks
-                if j >= chars.len() {
-                    break;
-                }
-            } else {
-                i += 1;
-            }
-        }
-
-        code_spans
-    }
-
-    /// Check if a character position is inside any code span
-    fn is_inside_code_span(&self, pos: usize, code_spans: &[(usize, usize)]) -> bool {
-        code_spans
-            .iter()
-            .any(|&(start, end)| pos >= start && pos <= end)
-    }
-
-    /// Get code block ranges to exclude from checking
-    fn get_code_block_ranges(&self, lines: &[&str]) -> Vec<bool> {
-        let mut in_code_block = vec![false; lines.len()];
-        let mut in_fenced_block = false;
-
-        for (i, line) in lines.iter().enumerate() {
-            let trimmed = line.trim();
-
-            // Check for fenced code blocks
-            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-                in_fenced_block = !in_fenced_block;
-                in_code_block[i] = true;
-                continue;
-            }
-
-            if in_fenced_block {
-                in_code_block[i] = true;
-                continue;
-            }
-        }
-
-        in_code_block
-    }
+/// Whether the emphasis at these byte offsets in `line` begins or ends inside a word
+fn touches_word(line: &str, start: usize, end: usize) -> bool {
+    let before = line[..start].chars().next_back();
+    let after = line[end + 1..].chars().next();
+    before.is_some_and(char::is_alphanumeric) || after.is_some_and(char::is_alphanumeric)
 }
 
 impl Default for MD049 {
@@ -297,7 +88,7 @@ impl Default for MD049 {
     }
 }
 
-impl Rule for MD049 {
+impl AstRule for MD049 {
     fn id(&self) -> &'static str {
         "MD049"
     }
@@ -318,37 +109,61 @@ impl Rule for MD049 {
         true
     }
 
-    fn check_with_ast<'a>(
-        &self,
-        document: &Document,
-        _ast: Option<&'a comrak::nodes::AstNode<'a>>,
-    ) -> Result<Vec<Violation>> {
+    fn check_ast<'a>(&self, document: &Document, ast: &'a AstNode<'a>) -> Result<Vec<Violation>> {
         let mut violations = Vec::new();
-        let lines: Vec<&str> = document.content.lines().collect();
-        let in_code_block = self.get_code_block_ranges(&lines);
-
-        let mut expected_style = match self.style {
-            EmphasisStyle::Asterisk => Some(EmphasisStyle::Asterisk),
-            EmphasisStyle::Underscore => Some(EmphasisStyle::Underscore),
+        let frontmatter_offset = document.frontmatter_ast_offset(ast);
+        let mut style = match self.style {
+            EmphasisStyle::Asterisk => Some('*'),
+            EmphasisStyle::Underscore => Some('_'),
             EmphasisStyle::Consistent => None, // Detect from first usage
         };
 
-        for (line_number, line) in lines.iter().enumerate() {
-            let line_number = line_number + 1;
-
-            // Skip lines inside code blocks
-            if in_code_block[line_number - 1] {
+        for node in ast.descendants() {
+            let data = node.data.borrow();
+            let span = data.sourcepos;
+            // Emphasis that wraps onto another line is not checked
+            if !matches!(data.value, NodeValue::Emph) || span.start.line != span.end.line {
                 continue;
             }
 
-            let (line_violations, detected_style, _fixed_line) =
-                self.check_line_emphasis(document, line, line_number, expected_style);
-            violations.extend(line_violations);
-
-            // Update expected style if we detected one
-            if expected_style.is_none() && detected_style.is_some() {
-                expected_style = detected_style;
+            let line_number = span.start.line + frontmatter_offset;
+            let Some(line) = document.lines.get(line_number - 1) else {
+                continue;
+            };
+            let (start, end) = (span.start.column - 1, span.end.column - 1);
+            let Some(marker) = emphasis_marker(line, start, end) else {
+                continue;
+            };
+            // Underscores cannot replace asterisks inside a word, so these asterisks
+            // are not a choice of style
+            if marker == '*' && touches_word(line, start, end) {
+                continue;
             }
+
+            let expected = *style.get_or_insert(marker);
+            if marker == expected {
+                continue;
+            }
+
+            let (Some(fix_start), Some(fix_end)) = (
+                Position::from_byte_offset_in_line(line_number, line, start),
+                Position::from_byte_offset_in_line(line_number, line, end + 1),
+            ) else {
+                continue;
+            };
+            let fix = Fix {
+                description: format!("Change emphasis marker from '{marker}' to '{expected}'"),
+                replacement: Some(format!("{expected}{}{expected}", &line[start + 1..end])),
+                start: fix_start,
+                end: fix_end,
+            };
+            violations.push(self.create_violation_with_fix(
+                format!("Emphasis style inconsistent - expected '{expected}' but found '{marker}'"),
+                line_number,
+                fix_start.column,
+                Severity::Warning,
+                fix,
+            ));
         }
 
         Ok(violations)
@@ -585,10 +400,7 @@ And `checked_*` with _different emphasis style_.
 
         let fix = violations[0].fix.as_ref().unwrap();
         assert_eq!(fix.description, "Change emphasis marker from '_' to '*'");
-        assert_eq!(
-            fix.replacement,
-            Some("This has *emphasis* and more *italic text* here.\n".to_string())
-        );
+        assert_eq!(fix.replacement, Some("*italic text*".to_string()));
     }
 
     #[test]
@@ -605,10 +417,7 @@ And `checked_*` with _different emphasis style_.
 
         let fix = violations[0].fix.as_ref().unwrap();
         assert_eq!(fix.description, "Change emphasis marker from '*' to '_'");
-        assert_eq!(
-            fix.replacement,
-            Some("This has _emphasis_ and more _italic text_ here.\n".to_string())
-        );
+        assert_eq!(fix.replacement, Some("_italic text_".to_string()));
     }
 
     #[test]
@@ -641,5 +450,71 @@ And _another one_.
     fn test_md049_can_fix() {
         let rule = MD049::new();
         assert!(Rule::can_fix(&rule));
+    }
+
+    #[test]
+    fn test_md049_ignores_markers_that_do_not_set_a_style() {
+        for text in [
+            "Outliers fall outside Q1-1.5*IQR to Q3+1.5*IQR.",
+            "The result of 2 * 3 * 4 is 24.",
+            r"Escaped \*asterisks\* are literal.",
+            "Part of a word: un*frigging*believable.",
+        ] {
+            let content = format!("{text}\n\nText with _emphasis_ here.\n");
+            let document = Document::new(content, PathBuf::from("test.md")).unwrap();
+            let violations = MD049::new().check(&document).unwrap();
+            assert!(violations.is_empty(), "{text}: {violations:?}");
+        }
+    }
+
+    #[test]
+    fn test_md049_ignores_underscores_inside_words() {
+        let content = "Some *real* emphasis.\n\nCall snake_case_name, then _private_name_ok.\n";
+        let document = Document::new(content.to_string(), PathBuf::from("test.md")).unwrap();
+        let violations = MD049::new().check(&document).unwrap();
+
+        assert!(violations.is_empty(), "{violations:?}");
+    }
+
+    #[test]
+    fn test_md049_detects_emphasis_next_to_punctuation() {
+        let content = "Some *real* emphasis.\n\nIn parentheses (_one_), and quoted \"_two_\".\n";
+        let document = Document::new(content.to_string(), PathBuf::from("test.md")).unwrap();
+        let violations = MD049::new().check(&document).unwrap();
+
+        let columns: Vec<usize> = violations.iter().map(|v| v.column).collect();
+        assert_eq!(columns, [17, 37]);
+    }
+
+    #[test]
+    fn test_md049_ignores_markers_outside_emphasis() {
+        for text in [
+            "A [link](https://example.com/a/*b*/c) here.",
+            "<b title=\"*b*\">HTML</b>",
+            "Emphasis _over two\nlines_ and * a list-like * asterisk.",
+        ] {
+            let content = format!("Text with _emphasis_ here.\n\n{text}\n");
+            let document = create_test_document(&content);
+            let violations = MD049::new().check(&document).unwrap();
+            assert!(violations.is_empty(), "{text}: {violations:?}");
+        }
+    }
+
+    #[test]
+    fn test_md049_fixes_every_emphasis_in_a_line() {
+        let mut registry = mdbook_lint_core::PluginRegistry::new();
+        registry
+            .register_provider(Box::new(crate::StandardRuleProvider))
+            .unwrap();
+        let engine = registry.create_engine().unwrap();
+
+        for frontmatter in ["", "---\ntitle: Test\n---\n\n"] {
+            let content = format!("{frontmatter}É *one*, _two_ and _three_.\n");
+            let violations = MD049::new().check(&create_test_document(&content)).unwrap();
+            let (fixed, skipped) = engine.apply_fixes(&content, &violations);
+
+            assert_eq!(fixed, format!("{frontmatter}É *one*, *two* and *three*.\n"));
+            assert!(skipped.is_empty());
+        }
     }
 }
