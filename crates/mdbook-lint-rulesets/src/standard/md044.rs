@@ -3,23 +3,22 @@
 //! This rule checks that proper names (like company names, product names, etc.)
 //! are capitalized correctly throughout the document.
 
+use super::literal_code::code_span_length;
 use mdbook_lint_core::error::Result;
 use mdbook_lint_core::rule::{Rule, RuleCategory, RuleMetadata};
 use mdbook_lint_core::{
     Document,
     violation::{Severity, Violation},
 };
-use regex::{Captures, Regex};
+use regex::Regex;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-/// A code span, or an HTML opening or closing tag as CommonMark defines them
-///
-/// Whichever starts first wins, so a tag inside a code span is not matched.
-static CODE_SPAN_OR_HTML_TAG: LazyLock<Regex> = LazyLock::new(|| {
+/// An HTML opening or closing tag at the start of the text, as CommonMark defines them
+static HTML_TAG: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?s)```.+?```|``.+?``|`[^`]+`|</?[A-Za-z][A-Za-z0-9-]*(?:\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:\s*=\s*(?:[^\s"'=<>`]+|'[^']*'|"[^"]*"))?)*\s*/?>"#,
+        r#"^</?[A-Za-z][A-Za-z0-9-]*(?:\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:\s*=\s*(?:[^\s"'=<>`]+|'[^']*'|"[^"]*"))?)*\s*/?>"#,
     )
     .expect("Invalid regex")
 });
@@ -471,16 +470,32 @@ fn mask_html_tags(content: &str) -> Cow<'_, str> {
     Cow::Owned(masked)
 }
 
-fn mask_tags_in_block(block: &str) -> Cow<'_, str> {
-    CODE_SPAN_OR_HTML_TAG.replace_all(block, |found: &Captures| {
-        if found[0].starts_with('`') {
-            return found[0].to_string();
+/// Replace the HTML tags in one block, leaving code spans and escaped characters
+fn mask_tags_in_block(block: &str) -> String {
+    let mut masked = String::with_capacity(block.len());
+    let mut rest = block;
+
+    while let Some(next) = rest.find(['`', '<', '\\']) {
+        masked.push_str(&rest[..next]);
+        rest = &rest[next..];
+
+        let tag = HTML_TAG.find(rest);
+        let length = match rest.as_bytes()[0] {
+            b'`' => code_span_length(rest),
+            b'<' => tag.map_or(1, |tag| tag.end()),
+            _ => rest.chars().take(2).map(char::len_utf8).sum(),
+        };
+        let (token, after) = rest.split_at(length);
+        if tag.is_some() {
+            masked.extend(token.chars().map(|c| if c == '\n' { c } else { ' ' }));
+        } else {
+            masked.push_str(token);
         }
-        found[0]
-            .chars()
-            .map(|c| if c == '\n' { c } else { ' ' })
-            .collect::<String>()
-    })
+        rest = after;
+    }
+
+    masked.push_str(rest);
+    masked
 }
 
 impl Default for MD044 {
@@ -1165,10 +1180,13 @@ These should all be flagged since they're not in URLs.
         let paragraph = "An open <a title=\"\n\nUse github.\n\nThe end\">\n";
         assert_eq!(reported(&rule, paragraph), ["github"]);
 
-        for ticks in ["`", "``"] {
-            let spans =
-                format!("Type {ticks}<a title=\"{ticks}, use github, then {ticks}\">{ticks}.");
-            assert_eq!(reported(&rule, &spans), ["github"], "{spans}");
+        for content in [
+            "Type `<a title=\"`, use github, then `\">`.",
+            "Type ``<a title=\"``, use github, then `\">`.",
+            "Type ````a ``` <a title=\"````.\nUse github, then `\">`.",
+            "Type \\<a title=\", use github, then \">.",
+        ] {
+            assert_eq!(reported(&rule, content), ["github"], "{content}");
         }
     }
 }

@@ -129,6 +129,13 @@ fn find_backtick_run(bytes: &[u8], length: usize) -> Option<usize> {
     None
 }
 
+/// The length of the code span at the start of `text`, or of its backticks if unclosed
+pub(super) fn code_span_length(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let run = run_length(bytes, b'`');
+    find_backtick_run(&bytes[run..], run).map_or(run, |length| run + length + run)
+}
+
 /// The content range of the code element whose opening tag is at `pos`
 fn find_code_element(bytes: &[u8], pos: usize, block_end: usize) -> Option<(usize, usize)> {
     let tag = &bytes[pos + 1..];
