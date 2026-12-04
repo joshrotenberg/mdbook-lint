@@ -72,7 +72,9 @@ impl MD045 {
                 .next()
                 .and_then(|f| f.rsplit('.').nth(1))
                 .unwrap_or("image")
-                .replace(['_', '-'], " ");
+                .replace(['_', '-', '[', ']'], " ")
+                .trim()
+                .to_string();
 
             let message = "Images should have alternate text".to_string();
             violations.push(
@@ -98,13 +100,13 @@ impl MD045 {
 
 /// The fix that adds `placeholder` to the image at this byte column of `line`
 ///
-/// Returns `None` if there is no image with blank alt text at that column. The parser
-/// can report a wrong one, for example after an escaped pipe in a table.
+/// Returns `None` if there is no image with blank alt text at that column, or if the
+/// line has an escaped pipe, because the parser reports wrong columns after one.
 fn alt_text_fix(line: &str, line_number: usize, column: usize, placeholder: &str) -> Option<Fix> {
     let alt_start = column + 1;
     let alt_text = line.get(column - 1..)?.strip_prefix("![")?;
     let alt_end = alt_start + alt_text.find(']')?;
-    if !line[alt_start..alt_end].trim().is_empty() {
+    if line.contains(r"\|") || !line[alt_start..alt_end].trim().is_empty() {
         return None;
     }
 
@@ -369,12 +371,31 @@ All bad: ![](img6.png) and ![  ](img7.png).
     }
 
     #[test]
-    fn test_md045_no_fix_without_an_empty_image_at_the_position() {
-        let content = "| A | B |\n|---|---|\n| ![x](x.png) \\| ![](y.png) | z |\n";
-        let document = Document::new(content.to_string(), PathBuf::from("test.md")).unwrap();
-        let violations = MD045.check(&document).unwrap();
+    fn test_md045_no_fix_after_an_escaped_pipe() {
+        for row in [
+            r"| ![x](x.png) \| ![](y.png) | z |",
+            r"| \|\|\|\|\| `![]` ![](photo.png) | z |",
+        ] {
+            let content = format!("| A | B |\n|---|---|\n{row}\n");
+            let document = Document::new(content, PathBuf::from("test.md")).unwrap();
+            let violations = MD045.check(&document).unwrap();
 
-        assert_eq!(violations.len(), 1);
-        assert!(violations[0].fix.is_none());
+            assert_eq!(violations.len(), 1, "{row}");
+            assert!(violations[0].fix.is_none(), "{row}");
+        }
+    }
+
+    #[test]
+    fn test_md045_placeholder_has_no_brackets() {
+        let content = "![](a]b.png) and ![](shot[1].png)\n";
+        let document = Document::new(content.to_string(), PathBuf::from("test.md")).unwrap();
+        let replacements: Vec<String> = MD045
+            .check(&document)
+            .unwrap()
+            .into_iter()
+            .filter_map(|v| v.fix?.replacement)
+            .collect();
+
+        assert_eq!(replacements, ["a b", "shot 1"]);
     }
 }
