@@ -12,7 +12,9 @@ use std::collections::HashMap;
 
 /// MDBOOK004: No duplicate chapter titles across the book
 ///
-/// This rule checks that each chapter has a unique title within the book.
+/// A chapter title is a level 1 heading. Repeated subheadings are not chapter
+/// titles; MD024 covers those.
+///
 /// Note: This rule is designed to work with individual chapters and will
 /// need cross-file coordination to detect duplicates across the entire book.
 ///
@@ -130,9 +132,10 @@ impl AstRule for MDBOOK004 {
         let mut title_positions = HashMap::new();
         let frontmatter_offset = document.frontmatter_ast_offset(ast);
 
-        // Extract all heading titles and their positions
+        // Extract chapter titles and their positions
         for node in ast.descendants() {
-            if let NodeValue::Heading(_heading) = &node.data.borrow().value
+            if let NodeValue::Heading(heading) = &node.data.borrow().value
+                && heading.level == 1
                 && let Some((line, column)) = document
                     .node_position(node)
                     .map(|(line, column)| (line + frontmatter_offset, column))
@@ -290,7 +293,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mdbook004_different_heading_levels() {
+    fn test_mdbook004_subheading_matching_title_is_not_a_duplicate() {
         let content = MarkdownBuilder::new()
             .heading(1, "Setup")
             .blank_line()
@@ -299,9 +302,25 @@ mod tests {
             .heading(3, "Setup")
             .build();
 
-        // Even different heading levels should be considered duplicates
-        let violations = assert_violation_count(MDBOOK004::default(), &content, 2);
-        assert_violation_contains_message(&violations, "Duplicate chapter title 'Setup'");
+        assert_no_violations(MDBOOK004::default(), &content);
+    }
+
+    #[test]
+    fn test_mdbook004_repeated_subheadings_are_not_chapter_titles() {
+        // Issue #513: the same subheading under different sections of one chapter
+        let content = MarkdownBuilder::new()
+            .heading(1, "Output Formats")
+            .blank_line()
+            .heading(2, "YAML")
+            .blank_line()
+            .heading(3, "Use Cases")
+            .blank_line()
+            .heading(2, "CSV")
+            .blank_line()
+            .heading(3, "Use Cases")
+            .build();
+
+        assert_no_violations(MDBOOK004::default(), &content);
     }
 
     #[test]
@@ -309,7 +328,7 @@ mod tests {
         let content = MarkdownBuilder::new()
             .line("# ")
             .blank_line()
-            .line("## ")
+            .line("# ")
             .blank_line()
             .heading(1, "Real Title")
             .build();
@@ -420,7 +439,7 @@ mod frontmatter_offset_tests {
     #[test]
     fn test_mdbook004_frontmatter_offset() {
         let (violations, offset) =
-            assert_frontmatter_offset(&MDBOOK004::default(), "# Same\n\n## Same\n");
+            assert_frontmatter_offset(&MDBOOK004::default(), "# Same\n\n# Same\n");
         let first = 1 + offset;
         assert!(
             violations[0]
