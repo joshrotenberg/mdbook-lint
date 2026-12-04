@@ -44,6 +44,10 @@ pub(super) fn mask_brackets(content: &str) -> String {
                     None => start,
                 };
             }
+            b'<' if bytes[pos..].starts_with(b"<!--") => {
+                let comment = bytes[pos..].windows(3).position(|end| end == b"-->");
+                pos += comment.map_or(1, |length| length + 3);
+            }
             b'<' => {
                 pos = match find_code_element(bytes, pos, block_end) {
                     Some((start, end)) => {
@@ -95,7 +99,9 @@ fn run_length(bytes: &[u8], marker: u8) -> usize {
 
 /// The fence that is open after `line`, given the one that was open before it
 fn next_fence(open: Option<(u8, usize)>, line: &[u8]) -> Option<(u8, usize)> {
-    let marker = *line.first()?;
+    let Some(&marker) = line.first() else {
+        return open;
+    };
     let length = run_length(line, marker);
     match open {
         Some((open_marker, open_length)) => {
@@ -183,10 +189,20 @@ mod tests {
             r"\<code>[a][b]</code>",
             "unmatched ` [a][b]",
             "```text\n<code>\n```\n\n[a][b] </code>",
+            "```text\na\n\n<code>\n```\n[a][b] </code>",
+            "<!-- <code> --> [a][b] <!-- </code> -->",
             "````markdown\n```text\n<code>\n```\n````\n\n[a][b] </code>",
         ] {
             assert_eq!(mask_brackets(content), content);
         }
+    }
+
+    #[test]
+    fn masks_code_after_a_fence_with_a_blank_line() {
+        assert_eq!(
+            mask_brackets("```text\na\n\nb\n```\n<code>f(x)[0]</code>\n"),
+            "```text\na\n\nb\n```\n<code>f(x) 0 </code>\n"
+        );
     }
 
     #[test]
