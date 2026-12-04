@@ -8,26 +8,36 @@ Duplicate chapter titles create confusion in navigation and can cause issues
 with mdBook's URL generation. Each chapter should have a distinct, identifiable
 title.
 
+## What It Checks
+
+The rule compares the level 1 headings within each file. It does not compare titles
+across files or entries in `SUMMARY.md`. Repeated subheadings are covered by
+[MD024](../standard/md024.md).
+
 ## Examples
 
-### Incorrect (SUMMARY.md)
+### Incorrect
 
 ```markdown
-# Summary
+# Introduction
 
-- [Introduction](./intro.md)
-- [Getting Started](./start.md)
-- [Introduction](./advanced-intro.md)  <!-- Duplicate -->
+The first introduction.
+
+# Introduction
+
+The second introduction.
 ```
 
 ### Correct
 
 ```markdown
-# Summary
+# Introduction
 
-- [Introduction](./intro.md)
-- [Getting Started](./start.md)
-- [Advanced Introduction](./advanced-intro.md)
+The first introduction.
+
+# Advanced Introduction
+
+The second introduction.
 ```
 
 ## Configuration
@@ -45,15 +55,14 @@ ignore_prefixes = ["Chapter", "Part"]  # Prefixes stripped before comparing (def
 
 ## When to Disable
 
-- Books with intentionally repeated section names
-- Multi-part books where repetition is meaningful
+- Files that intentionally repeat a level 1 heading
 
 ## Rule Details
 
 - **Rule ID**: MDBOOK004
 - **Aliases**: no-duplicate-chapter-titles
 - **Category**: MdBook
-- **Severity**: Warning
+- **Severity**: Error
 - **Auto-fix**: No
 
 ## Impact
