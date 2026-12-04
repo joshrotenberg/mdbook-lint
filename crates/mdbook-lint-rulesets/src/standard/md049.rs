@@ -59,10 +59,13 @@ impl MD049 {
 
 /// The marker of the emphasis at these byte offsets in `line`
 ///
-/// Returns `None` for markers that are part of a longer run, such as `***`. The parser
-/// can also report a wrong position, for example after an escaped pipe in a table, so
-/// the offsets are only trusted if they point at a pair of markers.
+/// Returns `None` for markers that are part of a longer run, such as `***`, and in lines
+/// with an escaped pipe, because the parser reports wrong columns after one.
 fn emphasis_marker(line: &str, start: usize, end: usize) -> Option<char> {
+    if line.contains(r"\|") {
+        return None;
+    }
+
     let bytes = line.as_bytes();
     let marker = *bytes.get(start)?;
     let is_single = |pos: usize| {
@@ -516,5 +519,14 @@ And _another one_.
             assert_eq!(fixed, format!("{frontmatter}É *one*, *two* and *three*.\n"));
             assert!(skipped.is_empty());
         }
+    }
+
+    #[test]
+    fn test_md049_ignores_lines_with_escaped_pipes() {
+        let row = r"| \|\|\|\|\| `*x*` *y* | z |";
+        let content = format!("Some _style_ here.\n\n| A | B |\n|---|---|\n{row}\n");
+        let violations = MD049::new().check(&create_test_document(&content)).unwrap();
+
+        assert!(violations.is_empty(), "{violations:?}");
     }
 }
