@@ -185,7 +185,7 @@ impl MD044 {
                             && !self.is_in_code_span(line, safe_byte_pos)
                             && !self.is_in_url_context(line, safe_byte_pos)
                         {
-                            matches.push((safe_byte_pos, actual_text, correct.clone()));
+                            matches.push((char_pos, actual_text, correct.clone()));
                         }
                     }
                 }
@@ -443,12 +443,12 @@ fn starts_dotted_name<'a>(mut after: impl Iterator<Item = &'a char>) -> bool {
     !label.is_empty() && !label.eq_ignore_ascii_case("js")
 }
 
-/// Replace HTML tags with spaces, keeping line breaks and byte offsets
+/// Replace HTML tags with spaces, keeping line breaks and character positions
 fn mask_html_tags(content: &str) -> Cow<'_, str> {
     HTML_TAG.replace_all(content, |tag: &Captures| {
         tag[0]
-            .bytes()
-            .map(|byte| if byte == b'\n' { '\n' } else { ' ' })
+            .chars()
+            .map(|c| if c == '\n' { c } else { ' ' })
             .collect::<String>()
     })
 }
@@ -1119,6 +1119,6 @@ These should all be flagged since they're not in URLs.
         let document = create_test_document("<b\ntitle=\"é\">x</b> github\n");
         let violations = MD044::new().check(&document).unwrap();
         assert_eq!(violations.len(), 1);
-        assert_eq!((violations[0].line, violations[0].column), (2, 18));
+        assert_eq!((violations[0].line, violations[0].column), (2, 17));
     }
 }
