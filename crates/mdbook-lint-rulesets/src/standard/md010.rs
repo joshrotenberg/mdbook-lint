@@ -44,8 +44,7 @@
 //! This rule supports automatic fixing. The fix will:
 //!
 //! - Replace each tab character with the configured number of spaces
-//! - Preserve the visual indentation of your content
-//! - Handle tabs in all contexts (text, lists, code blocks)
+//! - Leave code block content unchanged, because tabs can be significant there
 //!
 //! ## When to Disable
 //!
@@ -55,12 +54,14 @@
 //! - You're working with tab-delimited data files
 //! - You're documenting makefiles or other tab-sensitive formats
 
+use comrak::nodes::{AstNode, NodeValue};
 use mdbook_lint_core::error::Result;
-use mdbook_lint_core::rule::{Rule, RuleCategory, RuleMetadata};
+use mdbook_lint_core::rule::{AstRule, RuleCategory, RuleMetadata};
 use mdbook_lint_core::{
     Document,
     violation::{Fix, Position, Severity, Violation},
 };
+use std::collections::HashSet;
 
 /// Rule to check for hard tab characters
 pub struct MD010 {
@@ -119,13 +120,29 @@ impl MD010 {
     }
 }
 
+/// The 1-based numbers of the lines that are code block content, without fence lines
+fn code_block_lines<'a>(document: &Document, ast: &'a AstNode<'a>) -> HashSet<usize> {
+    let frontmatter_offset = document.frontmatter_ast_offset(ast);
+    let mut lines = HashSet::new();
+
+    for node in document.code_blocks(ast) {
+        let data = node.data.borrow();
+        if let NodeValue::CodeBlock(block) = &data.value {
+            let start = data.sourcepos.start.line + frontmatter_offset + usize::from(block.fenced);
+            lines.extend(start..start + block.literal.lines().count());
+        }
+    }
+
+    lines
+}
+
 impl Default for MD010 {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Rule for MD010 {
+impl AstRule for MD010 {
     fn id(&self) -> &'static str {
         "MD010"
     }
@@ -142,30 +159,15 @@ impl Rule for MD010 {
         RuleMetadata::stable(RuleCategory::Formatting).introduced_in("markdownlint v0.1.0")
     }
 
-    fn check_with_ast<'a>(
-        &self,
-        document: &Document,
-        _ast: Option<&'a comrak::nodes::AstNode<'a>>,
-    ) -> Result<Vec<Violation>> {
+    fn check_ast<'a>(&self, document: &Document, ast: &'a AstNode<'a>) -> Result<Vec<Violation>> {
         let mut violations = Vec::new();
-        let mut in_code_block = false;
+        let code_block_lines = code_block_lines(document, ast);
 
         for (line_number, line) in document.lines.iter().enumerate() {
             let line_num = line_number + 1; // Convert to 1-based line numbers
 
-            // Track fenced code block boundaries
-            let trimmed = line.trim_start();
-            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-                in_code_block = !in_code_block;
-                // Still check the fence line itself for tabs
-            }
-
-            // Skip code block content if code_blocks is false
-            if !self.code_blocks
-                && in_code_block
-                && !trimmed.starts_with("```")
-                && !trimmed.starts_with("~~~")
-            {
+            let in_code_block = code_block_lines.contains(&line_num);
+            if in_code_block && !self.code_blocks {
                 continue;
             }
 
@@ -173,15 +175,27 @@ impl Rule for MD010 {
             if let Some(tab_pos) = line.find('\t') {
                 let column = tab_pos + 1; // Convert to 1-based column
 
-                // Create replacement string with spaces
+                let message = format!(
+                    "Hard tab character found (consider using {} spaces)",
+                    self.spaces_per_tab
+                );
+
+                // Tabs can be significant in code, so they are reported but not replaced
+                if in_code_block {
+                    violations.push(self.create_violation(
+                        message,
+                        line_num,
+                        column,
+                        Severity::Warning,
+                    ));
+                    continue;
+                }
+
+                // Replace all tabs in the line
                 let replacement = " ".repeat(self.spaces_per_tab);
-
-                // Find all tabs in the line to create a complete fix
-                let fixed_line = line.replace('\t', &replacement);
-
                 let fix = Fix {
                     description: format!("Replace tab with {} spaces", self.spaces_per_tab),
-                    replacement: Some(fixed_line),
+                    replacement: Some(line.replace('\t', &replacement)),
                     start: Position {
                         line: line_num,
                         column: 1,
@@ -190,10 +204,7 @@ impl Rule for MD010 {
                 };
 
                 violations.push(self.create_violation_with_fix(
-                    format!(
-                        "Hard tab character found (consider using {} spaces)",
-                        self.spaces_per_tab
-                    ),
+                    message,
                     line_num,
                     column,
                     Severity::Warning,
@@ -337,7 +348,7 @@ mod tests {
 
     #[test]
     fn test_md010_fix_custom_spaces() {
-        let content = "\tIndented line.";
+        let content = "Spaced\tline.";
         let document = create_test_document(content);
         let rule = MD010::with_spaces_per_tab(2);
         let violations = rule.check(&document).unwrap();
@@ -347,7 +358,7 @@ mod tests {
 
         let fix = violations[0].fix.as_ref().unwrap();
         assert_eq!(fix.description, "Replace tab with 2 spaces");
-        assert_eq!(fix.replacement, Some("  Indented line.".to_string()));
+        assert_eq!(fix.replacement, Some("Spaced  line.".to_string()));
     }
 
     #[test]
@@ -362,7 +373,7 @@ mod tests {
         assert_eq!(violations.len(), 2);
         assert_eq!(violations[0].line, 2);
         assert_eq!(violations[1].line, 4);
-        assert!(violations[0].fix.is_some());
+        assert!(violations[0].fix.is_none());
         assert!(violations[1].fix.is_some());
     }
 
@@ -448,5 +459,37 @@ mod tests {
             fix.replacement,
             Some("Before        middle        after.".to_string())
         );
+    }
+
+    #[test]
+    fn test_md010_fix_leaves_code_block_content() {
+        for body in [
+            "```text\ncity\tname\n\nParis\tana\n```\n",
+            "````markdown\n```text\ncity\tname\n```\n````\n",
+            "- Item\n\n  ```text\n  city\tname\n  ```\n",
+            "Text\n\n    city\tname\n",
+            "Text\n\n\tcity\tname\n",
+        ] {
+            for frontmatter in ["", "---\ntitle: Test\n---\n\n"] {
+                let content = format!("{frontmatter}{body}");
+                let violations = MD010::new().check(&create_test_document(&content)).unwrap();
+                assert!(!violations.is_empty(), "{content:?}");
+                assert!(violations.iter().all(|v| v.fix.is_none()), "{content:?}");
+
+                let rule = MD010::new().with_code_blocks(false);
+                let violations = rule.check(&create_test_document(&content)).unwrap();
+                assert!(violations.is_empty(), "{content:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_md010_fixes_fence_lines() {
+        let document = create_test_document("```text\ttitle\ncode\n```\n");
+        let violations = MD010::new().check(&document).unwrap();
+
+        assert_eq!(violations.len(), 1);
+        let fix = violations[0].fix.as_ref().unwrap();
+        assert_eq!(fix.replacement.as_deref(), Some("```text    title"));
     }
 }

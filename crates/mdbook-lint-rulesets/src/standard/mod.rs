@@ -4,6 +4,7 @@
 //! as defined by the markdownlint specification.
 
 mod atx;
+mod literal_code;
 
 // Standard markdownlint rules (MD001-MD059)
 pub mod md001;

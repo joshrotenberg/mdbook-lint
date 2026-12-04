@@ -7,7 +7,7 @@ use mdbook_lint_core::error::Result;
 use mdbook_lint_core::rule::{AstRule, RuleCategory, RuleMetadata};
 use mdbook_lint_core::{
     Document,
-    violation::{Fix, Severity, Violation},
+    violation::{Severity, Violation},
 };
 use std::collections::HashMap;
 
@@ -68,10 +68,6 @@ impl AstRule for MD024 {
         RuleMetadata::stable(RuleCategory::Content).introduced_in("mdbook-lint v0.1.0")
     }
 
-    fn can_fix(&self) -> bool {
-        true
-    }
-
     fn check_ast<'a>(&self, document: &Document, ast: &'a AstNode<'a>) -> Result<Vec<Violation>> {
         let mut violations = Vec::new();
 
@@ -116,51 +112,14 @@ impl MD024 {
                 let normalized_text = self.normalize_heading_text(heading_text);
 
                 if let Some((first_line, _first_column)) = seen_headings.get(&normalized_text) {
-                    // Create fix by appending a number to make it unique
-                    let line_content = &document.lines[line - 1];
-                    let mut counter = 2;
-                    let mut unique_text = format!("{} {}", heading_text, counter);
-                    let mut normalized_unique = self.normalize_heading_text(&unique_text);
-
-                    // Find a unique number to append
-                    while seen_headings.contains_key(&normalized_unique) {
-                        counter += 1;
-                        unique_text = format!("{} {}", heading_text, counter);
-                        normalized_unique = self.normalize_heading_text(&unique_text);
-                    }
-
-                    // Build the fixed line
-                    let fixed_line = if line_content.trim_start().starts_with('#') {
-                        // ATX heading
-                        let trimmed = line_content.trim_start();
-                        let hashes_end = trimmed.find(|c: char| c != '#').unwrap_or(trimmed.len());
-                        let hashes = &trimmed[..hashes_end];
-                        format!("{} {}", hashes, unique_text)
-                    } else {
-                        // Setext heading - keep original format but change text
-                        unique_text.clone()
-                    };
-
-                    let fix = Fix::line_replacement(
-                        format!("Make heading unique by appending ' {}'", counter),
-                        fixed_line,
-                        line,
-                        line_content,
-                        document.line_ending(line),
-                    );
-
-                    violations.push(self.create_violation_with_fix(
+                    violations.push(self.create_violation(
                         format!(
                             "Duplicate heading content: '{heading_text}' (first occurrence at line {first_line})"
                         ),
                         line,
                         column,
                         Severity::Warning,
-                        fix,
                     ));
-
-                    // Add the unique heading to seen_headings so subsequent duplicates know about it
-                    seen_headings.insert(normalized_unique, (line, column));
                 } else {
                     seen_headings.insert(normalized_text, (line, column));
                 }
@@ -201,51 +160,14 @@ impl MD024 {
                 let level_map = headings_by_level.entry(level).or_default();
 
                 if let Some((first_line, _first_column)) = level_map.get(&normalized_text) {
-                    // Create fix by appending a number to make it unique
-                    let line_content = &document.lines[line - 1];
-                    let mut counter = 2;
-                    let mut unique_text = format!("{} {}", heading_text, counter);
-                    let mut normalized_unique = self.normalize_heading_text(&unique_text);
-
-                    // Find a unique number to append
-                    while level_map.contains_key(&normalized_unique) {
-                        counter += 1;
-                        unique_text = format!("{} {}", heading_text, counter);
-                        normalized_unique = self.normalize_heading_text(&unique_text);
-                    }
-
-                    // Build the fixed line
-                    let fixed_line = if line_content.trim_start().starts_with('#') {
-                        // ATX heading
-                        let trimmed = line_content.trim_start();
-                        let hashes_end = trimmed.find(|c: char| c != '#').unwrap_or(trimmed.len());
-                        let hashes = &trimmed[..hashes_end];
-                        format!("{} {}", hashes, unique_text)
-                    } else {
-                        // Setext heading - keep original format but change text
-                        unique_text.clone()
-                    };
-
-                    let fix = Fix::line_replacement(
-                        format!("Make heading unique by appending ' {}'", counter),
-                        fixed_line,
-                        line,
-                        line_content,
-                        document.line_ending(line),
-                    );
-
-                    violations.push(self.create_violation_with_fix(
+                    violations.push(self.create_violation(
                         format!(
                             "Duplicate heading content at level {level}: '{heading_text}' (first occurrence at line {first_line})"
                         ),
                         line,
                         column,
                         Severity::Warning,
-                        fix,
                     ));
-
-                    // Add the unique heading to level_map so subsequent duplicates know about it
-                    level_map.insert(normalized_unique, (line, column));
                 } else {
                     level_map.insert(normalized_text, (line, column));
                 }
@@ -516,56 +438,36 @@ ATX Heading
     }
 
     #[test]
-    fn test_md024_fix_duplicate_headings() {
-        let content = r#"# Introduction
-## Setup
-## Setup
-### Details"#;
+    fn test_md024_has_no_fix() {
+        let content = "# Formats\n\n## Use Cases\n\n## Use Cases\n";
         let document = Document::new(content.to_string(), PathBuf::from("test.md")).unwrap();
-        let rule = MD024::new();
-        let violations = rule.check(&document).unwrap();
 
-        assert_eq!(violations.len(), 1);
-        assert!(violations[0].fix.is_some());
-
-        let fix = violations[0].fix.as_ref().unwrap();
-        assert_eq!(fix.description, "Make heading unique by appending ' 2'");
-        assert_eq!(fix.replacement, Some("## Setup 2\n".to_string()));
+        for rule in [MD024::new(), MD024::with_siblings_only(true)] {
+            let violations = rule.check(&document).unwrap();
+            assert_eq!(violations.len(), 1);
+            assert!(violations[0].fix.is_none());
+            assert!(!mdbook_lint_core::AstRule::can_fix(&rule));
+        }
     }
 
     #[test]
-    fn test_md024_fix_multiple_duplicates() {
-        let content = r#"# Title
-## Config
-## Config
-## Config"#;
+    fn test_md024_numbered_heading_is_not_a_duplicate() {
+        let content = "# Formats\n\n## Use Cases\n\n## Use Cases\n\n## Use Cases 2\n";
         let document = Document::new(content.to_string(), PathBuf::from("test.md")).unwrap();
-        let rule = MD024::new();
-        let violations = rule.check(&document).unwrap();
 
-        assert_eq!(violations.len(), 2);
-
-        // First duplicate gets 2
-        assert!(violations[0].fix.is_some());
-        let fix1 = violations[0].fix.as_ref().unwrap();
-        assert_eq!(fix1.description, "Make heading unique by appending ' 2'");
-        assert_eq!(fix1.replacement, Some("## Config 2\n".to_string()));
-
-        // Second duplicate gets 3
-        assert!(violations[1].fix.is_some());
-        let fix2 = violations[1].fix.as_ref().unwrap();
-        assert_eq!(fix2.description, "Make heading unique by appending ' 3'");
-        assert_eq!(fix2.replacement, Some("## Config 3".to_string()));
+        for rule in [MD024::new(), MD024::with_siblings_only(true)] {
+            let lines: Vec<usize> = rule
+                .check(&document)
+                .unwrap()
+                .iter()
+                .map(|v| v.line)
+                .collect();
+            assert_eq!(lines, [5]);
+        }
     }
 
-    #[test]
-    fn test_md024_can_fix() {
-        let rule = MD024::new();
-        assert!(mdbook_lint_core::AstRule::can_fix(&rule));
-    }
-
-    /// Lints `body` plain and behind YAML frontmatter, asserting every violation and
-    /// its Fix move down by exactly the frontmatter height with identical replacements.
+    /// Lints `body` plain and behind YAML frontmatter, asserting every violation moves
+    /// down by exactly the frontmatter height.
     fn assert_frontmatter_offset(rule: &dyn Rule, body: &str) -> (Vec<Violation>, usize) {
         let frontmatter = "---\ntitle: Test\n---\n\n";
         let offset = frontmatter.matches('\n').count();
@@ -580,9 +482,6 @@ ATX Heading
         assert_eq!(plain.len(), with_frontmatter.len());
         for (p, f) in plain.iter().zip(&with_frontmatter) {
             assert_eq!(f.line, p.line + offset, "violation line not offset");
-            let (p_fix, f_fix) = (p.fix.as_ref().unwrap(), f.fix.as_ref().unwrap());
-            assert_eq!(f_fix.start.line, f.line, "fix anchored to the wrong line");
-            assert_eq!(f_fix.replacement, p_fix.replacement);
         }
         (with_frontmatter, offset)
     }

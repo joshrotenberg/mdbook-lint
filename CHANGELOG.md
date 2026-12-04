@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.16.3] - 2026-12-04
+
+### Bug Fixes
+- *(adr)* Handle frontmatter Nygard ADRs in ADR001 and ADR010 ([#521](https://github.com/joshrotenberg/mdbook-lint/pull/521)) ([8d520ad](https://github.com/joshrotenberg/mdbook-lint/commit/8d520ad90b3e2ef77ac7c99b6d92bc30fcc5afc5))
+- *(rules)* Skip MD049 in lines with escaped pipes ([#531](https://github.com/joshrotenberg/mdbook-lint/pull/531)) ([f362023](https://github.com/joshrotenberg/mdbook-lint/commit/f362023cfb6f86e0c60e57d50d1043d5a557518d))
+- *(rules)* Add MD045 alt text to the reported image ([#530](https://github.com/joshrotenberg/mdbook-lint/pull/530)) ([6247094](https://github.com/joshrotenberg/mdbook-lint/commit/6247094b9614d2d7dfa61978517ab516afe19e07))
+- *(rules)* Keep significant code span spaces in MD038 ([#529](https://github.com/joshrotenberg/mdbook-lint/pull/529)) ([a9c8baa](https://github.com/joshrotenberg/mdbook-lint/commit/a9c8baaeb785eda2f8985a7f0b316c5baf648702))
+- *(rules)* Keep tabs in code blocks when fixing MD010 ([#528](https://github.com/joshrotenberg/mdbook-lint/pull/528)) ([06bb7fe](https://github.com/joshrotenberg/mdbook-lint/commit/06bb7fe55765d1f59166c727cf1803c1edc0fbd6))
+- *(rules)* Stop MD024 fix from renaming headings ([#527](https://github.com/joshrotenberg/mdbook-lint/pull/527)) ([71bba82](https://github.com/joshrotenberg/mdbook-lint/commit/71bba820ddac2db34e548d13c178106c888c7572))
+- *(rules)* Take MD049 emphasis from the parsed document ([#526](https://github.com/joshrotenberg/mdbook-lint/pull/526)) ([053dcd8](https://github.com/joshrotenberg/mdbook-lint/commit/053dcd816b2a605aca31ef77e34de05d35e6d2d8))
+- *(rules)* Skip literal code in MD011 and MD052 ([#525](https://github.com/joshrotenberg/mdbook-lint/pull/525)) ([01f335f](https://github.com/joshrotenberg/mdbook-lint/commit/01f335f4e1ad563201c65b78df301b0b7825443c))
+- *(rules)* Skip code blocks in MD019 ([#522](https://github.com/joshrotenberg/mdbook-lint/pull/522)) ([9af3627](https://github.com/joshrotenberg/mdbook-lint/commit/9af3627eb3a99a19a278f6d9ab45e1b8aebbd154))
+
+
+
 ## [0.16.2] - 2026-09-29
 
 ### Bug Fixes

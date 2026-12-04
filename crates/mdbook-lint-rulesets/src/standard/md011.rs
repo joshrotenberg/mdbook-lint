@@ -2,6 +2,7 @@
 //!
 //! This rule checks for reversed link syntax: (text)\[url\] instead of \[text\](url).
 
+use super::literal_code::mask_brackets;
 use comrak::nodes::AstNode;
 use mdbook_lint_core::error::Result;
 use mdbook_lint_core::rule::{AstRule, RuleCategory, RuleMetadata};
@@ -37,8 +38,11 @@ impl AstRule for MD011 {
     fn check_ast<'a>(&self, document: &Document, _ast: &'a AstNode<'a>) -> Result<Vec<Violation>> {
         let mut violations = Vec::new();
         let mut in_code_block = false;
+        let masked = mask_brackets(&document.content);
 
-        for (line_number, line) in document.lines.iter().enumerate() {
+        for (line_number, (line, masked_line)) in
+            document.lines.iter().zip(masked.lines()).enumerate()
+        {
             // Track code block state
             if line.trim_start().starts_with("```") {
                 in_code_block = !in_code_block;
@@ -53,6 +57,7 @@ impl AstRule for MD011 {
             // Parse the line character by character looking for (text)[url] pattern
             // but skip content inside inline code spans
             let chars: Vec<char> = line.chars().collect();
+            let masked_chars: Vec<char> = masked_line.chars().collect();
             let mut i = 0;
 
             while i < chars.len() {
@@ -72,7 +77,7 @@ impl AstRule for MD011 {
                 if chars[i] == '(' {
                     // Found opening parenthesis, look for the pattern (text)[url]
                     if let Some((text, url, start_pos, end_pos)) =
-                        self.parse_reversed_link(&chars, i)
+                        self.parse_reversed_link(&chars, &masked_chars, i)
                     {
                         // Create fix to reverse the link syntax
                         let fix = Fix {
@@ -119,12 +124,16 @@ impl AstRule for MD011 {
 impl MD011 {
     /// Parse a potential reversed link starting at position `start`
     /// Returns (text, url, start_pos, end_pos) if a reversed link is found
+    ///
+    /// The syntax is matched in `masked`, where literal code has no brackets. The
+    /// returned text and URL come from `chars`.
     fn parse_reversed_link(
         &self,
         chars: &[char],
+        masked: &[char],
         start: usize,
     ) -> Option<(String, String, usize, usize)> {
-        if start >= chars.len() || chars[start] != '(' {
+        if start >= chars.len() || masked[start] != '(' {
             return None;
         }
 
@@ -132,38 +141,38 @@ impl MD011 {
         let mut text = String::new();
 
         // Parse text inside parentheses
-        while i < chars.len() && chars[i] != ')' {
+        while i < chars.len() && masked[i] != ')' {
             text.push(chars[i]);
             i += 1;
         }
 
         // Must find closing parenthesis
-        if i >= chars.len() || chars[i] != ')' {
+        if i >= chars.len() || masked[i] != ')' {
             return None;
         }
         i += 1; // Skip ')'
 
         // Must find opening bracket
-        if i >= chars.len() || chars[i] != '[' {
+        if i >= chars.len() || masked[i] != '[' {
             return None;
         }
         i += 1; // Skip '['
 
         // Check if this is a footnote reference [^...] - not a reversed link
-        if i < chars.len() && chars[i] == '^' {
+        if i < chars.len() && masked[i] == '^' {
             return None;
         }
 
         let mut url = String::new();
 
         // Parse URL inside brackets
-        while i < chars.len() && chars[i] != ']' {
+        while i < chars.len() && masked[i] != ']' {
             url.push(chars[i]);
             i += 1;
         }
 
         // Must find closing bracket
-        if i >= chars.len() || chars[i] != ']' {
+        if i >= chars.len() || masked[i] != ']' {
             return None;
         }
 
@@ -553,5 +562,32 @@ This (text)[url^with^carets] is still a reversed link.
             "Reversed link with ^ in URL should still be detected"
         );
         assert!(violations[0].message.contains("url^with^carets"));
+    }
+
+    #[test]
+    fn test_md011_literal_code_is_not_a_link() {
+        for content in [
+            "| sort | <code>sort_by(people, &amp;age)[].name</code> |\n",
+            "Call it (see <code>f(x)[0]</code> for details).\n",
+            "Call it (see `f(x)[0]` for details).\n",
+            "Wrapped <code>a +\nf(x)[0]</code> element.\n",
+        ] {
+            let document = Document::new(content.to_string(), PathBuf::from("test.md")).unwrap();
+            let violations = MD011.check(&document).unwrap();
+            assert!(violations.is_empty(), "{content:?}: {violations:?}");
+        }
+    }
+
+    #[test]
+    fn test_md011_fix_keeps_code_inside_link_text() {
+        let content = "A (see <code>a[0]</code>)[https://example.com] link.\n";
+        let document = Document::new(content.to_string(), PathBuf::from("test.md")).unwrap();
+        let violations = MD011.check(&document).unwrap();
+
+        assert_eq!(violations.len(), 1);
+        assert_eq!(
+            apply_first_fix(content, &violations),
+            "A [see <code>a[0]</code>](https://example.com) link.\n"
+        );
     }
 }

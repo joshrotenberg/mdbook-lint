@@ -537,12 +537,7 @@ fn looks_like_lint_target(arg: &str) -> bool {
     }
 
     // Check if it's an existing file or directory
-    let path = std::path::Path::new(arg);
-    if path.exists() {
-        return true;
-    }
-
-    false
+    std::path::Path::new(arg).exists()
 }
 
 /// Check if arguments suggest the user wants to run the lint command

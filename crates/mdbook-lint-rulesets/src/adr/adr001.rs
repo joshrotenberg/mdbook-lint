@@ -108,7 +108,10 @@ impl Rule for Adr001 {
                 && heading.level == 1
             {
                 found_h1 = true;
-                h1_line = node.data.borrow().sourcepos.start.line;
+                // comrak numbers lines after leading frontmatter as if the body
+                // began at line 1; translate back to a document line.
+                h1_line = node.data.borrow().sourcepos.start.line
+                    + document.frontmatter_ast_offset(ast_node);
 
                 // Extract heading text
                 for child in node.children() {
@@ -329,5 +332,29 @@ Accepted
         let rule = Adr001::default();
         let violations = rule.check(&doc).unwrap();
         assert!(violations.is_empty());
+    }
+
+    #[test]
+    fn test_frontmatter_nygard_title() {
+        // `adrs --ng` writes frontmatter with Nygard headings, which is
+        // auto-detected as Nygard. The title must be read from its own line,
+        // not from the line comrak reports relative to the body.
+        let content = "---\nnumber: 1\ntitle: Record architecture decisions\ndate: 2024-01-15\nstatus: accepted\n---\n\n# 1. Record architecture decisions\n\nDate: 2024-01-15\n\n## Status\n\nAccepted\n\n## Context\n\nContext.\n\n## Decision\n\nDecision.\n\n## Consequences\n\nConsequences.\n";
+        let doc = create_test_document(content);
+        let violations = Adr001::default().check(&doc).unwrap();
+        assert!(
+            violations.is_empty(),
+            "frontmatter Nygard ADR with a valid title, got: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn test_frontmatter_nygard_bad_title_reports_title_line() {
+        let content = "---\nnumber: 1\ntitle: Use Rust\ndate: 2024-01-15\nstatus: accepted\n---\n\n# Use Rust\n\n## Context\n\nContext.\n\n## Decision\n\nDecision.\n\n## Consequences\n\nConsequences.\n";
+        let doc = create_test_document(content);
+        let violations = Adr001::default().check(&doc).unwrap();
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].line, 8, "the title is on line 8");
+        assert!(violations[0].message.contains("found: '# Use Rust'"));
     }
 }

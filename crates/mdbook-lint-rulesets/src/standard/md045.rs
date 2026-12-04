@@ -7,7 +7,7 @@ use mdbook_lint_core::error::Result;
 use mdbook_lint_core::rule::{AstRule, RuleCategory, RuleMetadata};
 use mdbook_lint_core::{
     Document,
-    violation::{Fix, Severity, Violation},
+    violation::{Fix, Position, Severity, Violation},
 };
 
 /// Rule to check that images have alternate text
@@ -73,39 +73,23 @@ impl MD045 {
                 .next()
                 .and_then(|f| f.rsplit('.').nth(1))
                 .unwrap_or("image")
-                .replace(['_', '-'], " ");
+                .replace(['_', '-', '[', ']'], " ")
+                .trim()
+                .to_string();
 
-            // Find the image syntax in the line and replace it
-            // Look for ![](url) pattern and replace with ![alt](url)
-            let fixed_line = if let Some(start) = line_content.find("![") {
-                if let Some(end) = line_content[start..].find("]") {
-                    let before = &line_content[..start + 2];
-                    let after = &line_content[start + end..];
-                    format!("{}{}{}", before, placeholder, after)
-                } else {
-                    // Can't fix if syntax is malformed
-                    line_content.to_string()
-                }
-            } else {
-                // Can't find image syntax
-                line_content.to_string()
-            };
-
-            let fix = Fix::line_replacement(
-                format!("Add placeholder alt text: '{}'", placeholder),
-                fixed_line,
-                line,
-                line_content,
-                document.line_ending(line),
+            let message = "Images should have alternate text".to_string();
+            violations.push(
+                match alt_text_fix(line_content, line, column, &placeholder) {
+                    Some(fix) => self.create_violation_with_fix(
+                        message,
+                        line,
+                        column,
+                        Severity::Warning,
+                        fix,
+                    ),
+                    None => self.create_violation(message, line, column, Severity::Warning),
+                },
             );
-
-            violations.push(self.create_violation_with_fix(
-                "Images should have alternate text".to_string(),
-                line,
-                column,
-                Severity::Warning,
-                fix,
-            ));
         }
 
         // Recursively check children
@@ -113,6 +97,26 @@ impl MD045 {
             self.check_node(child, document, frontmatter_offset, violations);
         }
     }
+}
+
+/// The fix that adds `placeholder` to the image at this byte column of `line`
+///
+/// Returns `None` if there is no image with blank alt text at that column, or if the
+/// line has an escaped pipe, because the parser reports wrong columns after one.
+fn alt_text_fix(line: &str, line_number: usize, column: usize, placeholder: &str) -> Option<Fix> {
+    let alt_start = column + 1;
+    let alt_text = line.get(column - 1..)?.strip_prefix("![")?;
+    let alt_end = alt_start + alt_text.find(']')?;
+    if line.contains(r"\|") || !line[alt_start..alt_end].trim().is_empty() {
+        return None;
+    }
+
+    Some(Fix {
+        description: format!("Add placeholder alt text: '{placeholder}'"),
+        replacement: Some(placeholder.to_string()),
+        start: Position::from_byte_offset_in_line(line_number, line, alt_start)?,
+        end: Position::from_byte_offset_in_line(line_number, line, alt_end)?,
+    })
 }
 
 impl AstRule for MD045 {
@@ -339,6 +343,62 @@ All bad: ![](img6.png) and ![  ](img7.png).
         assert_eq!(violations[0].line, 1); // ![](img2.png)
         assert_eq!(violations[1].line, 5); // ![](img6.png)
         assert_eq!(violations[2].line, 5); // ![  ](img7.png)
+    }
+
+    #[test]
+    fn test_md045_fix_targets_the_reported_image() {
+        let mut registry = mdbook_lint_core::PluginRegistry::new();
+        registry
+            .register_provider(Box::new(crate::StandardRuleProvider))
+            .unwrap();
+        let engine = registry.create_engine().unwrap();
+
+        for (content, expected) in [
+            (
+                "![Diagram](diagram.png) and ![](photo.png)\n",
+                "![Diagram](diagram.png) and ![photo](photo.png)\n",
+            ),
+            (
+                "É ![](one.png), ![  ](two.png) and [![](three.png)](https://example.com)\n",
+                "É ![one](one.png), ![two](two.png) and [![three](three.png)](https://example.com)\n",
+            ),
+        ] {
+            let document = Document::new(content.to_string(), PathBuf::from("test.md")).unwrap();
+            let violations = MD045.check(&document).unwrap();
+            let (fixed, skipped) = engine.apply_fixes(content, &violations);
+
+            assert_eq!(fixed, expected);
+            assert!(skipped.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_md045_no_fix_after_an_escaped_pipe() {
+        for row in [
+            r"| ![x](x.png) \| ![](y.png) | z |",
+            r"| \|\|\|\|\| `![]` ![](photo.png) | z |",
+        ] {
+            let content = format!("| A | B |\n|---|---|\n{row}\n");
+            let document = Document::new(content, PathBuf::from("test.md")).unwrap();
+            let violations = MD045.check(&document).unwrap();
+
+            assert_eq!(violations.len(), 1, "{row}");
+            assert!(violations[0].fix.is_none(), "{row}");
+        }
+    }
+
+    #[test]
+    fn test_md045_placeholder_has_no_brackets() {
+        let content = "![](a]b.png) and ![](shot[1].png)\n";
+        let document = Document::new(content.to_string(), PathBuf::from("test.md")).unwrap();
+        let replacements: Vec<String> = MD045
+            .check(&document)
+            .unwrap()
+            .into_iter()
+            .filter_map(|v| v.fix?.replacement)
+            .collect();
+
+        assert_eq!(replacements, ["a b", "shot 1"]);
     }
 }
 
