@@ -14,10 +14,12 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-/// An HTML opening or closing tag, as CommonMark defines them
-static HTML_TAG: LazyLock<Regex> = LazyLock::new(|| {
+/// A code span, or an HTML opening or closing tag as CommonMark defines them
+///
+/// Whichever starts first wins, so a tag inside a code span is not matched.
+static CODE_SPAN_OR_HTML_TAG: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"</?[A-Za-z][A-Za-z0-9-]*(?:\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:\s*=\s*(?:[^\s"'=<>`]+|'[^']*'|"[^"]*"))?)*\s*/?>"#,
+        r#"(?s)```.+?```|``.+?``|`[^`]+`|</?[A-Za-z][A-Za-z0-9-]*(?:\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:\s*=\s*(?:[^\s"'=<>`]+|'[^']*'|"[^"]*"))?)*\s*/?>"#,
     )
     .expect("Invalid regex")
 });
@@ -470,8 +472,11 @@ fn mask_html_tags(content: &str) -> Cow<'_, str> {
 }
 
 fn mask_tags_in_block(block: &str) -> Cow<'_, str> {
-    HTML_TAG.replace_all(block, |tag: &Captures| {
-        tag[0]
+    CODE_SPAN_OR_HTML_TAG.replace_all(block, |found: &Captures| {
+        if found[0].starts_with('`') {
+            return found[0].to_string();
+        }
+        found[0]
             .chars()
             .map(|c| if c == '\n' { c } else { ' ' })
             .collect::<String>()
@@ -1159,5 +1164,11 @@ These should all be flagged since they're not in URLs.
 
         let paragraph = "An open <a title=\"\n\nUse github.\n\nThe end\">\n";
         assert_eq!(reported(&rule, paragraph), ["github"]);
+
+        for ticks in ["`", "``"] {
+            let spans =
+                format!("Type {ticks}<a title=\"{ticks}, use github, then {ticks}\">{ticks}.");
+            assert_eq!(reported(&rule, &spans), ["github"], "{spans}");
+        }
     }
 }
