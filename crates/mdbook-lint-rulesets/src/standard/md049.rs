@@ -75,6 +75,8 @@ impl MD049 {
         let chars: Vec<char> = line.chars().collect();
         let mut i = 0;
         let mut replacements = Vec::new(); // Track replacements for fixing
+        // Markers with no closing marker left in the line, so each is searched for once
+        let mut unclosed_markers = Vec::new();
 
         while i < chars.len() {
             // Skip if we're inside a code span
@@ -98,10 +100,22 @@ impl MD049 {
                     continue;
                 }
 
+                if unclosed_markers.contains(&marker) || !can_open_emphasis(&chars, i) {
+                    i += 1;
+                    continue;
+                }
+
                 // Look for closing marker
                 if let Some(end_pos) =
                     self.find_closing_emphasis_marker(&chars, i + 1, marker, &code_span_ranges)
                 {
+                    // Underscores cannot replace asterisks inside a word, so these
+                    // asterisks are not a choice of style.
+                    if marker == '*' && touches_word(&chars, i, end_pos) {
+                        i = end_pos + 1;
+                        continue;
+                    }
+
                     let current_style = if marker == '*' {
                         EmphasisStyle::Asterisk
                     } else {
@@ -155,6 +169,7 @@ impl MD049 {
 
                     i = end_pos + 1;
                 } else {
+                    unclosed_markers.push(marker);
                     i += 1;
                 }
             } else {
@@ -197,6 +212,10 @@ impl MD049 {
                     continue;
                 }
                 if i > 0 && chars[i - 1] == marker {
+                    i += 1;
+                    continue;
+                }
+                if !can_close_emphasis(chars, i) {
                     i += 1;
                     continue;
                 }
@@ -289,6 +308,48 @@ impl MD049 {
 
         in_code_block
     }
+}
+
+/// Whether the marker at `pos` can open emphasis, by the CommonMark flanking rules
+fn can_open_emphasis(chars: &[char], pos: usize) -> bool {
+    let (left, right) = flanking(chars, pos);
+    let before = pos.checked_sub(1).map(|before| chars[before]);
+    left && (chars[pos] == '*' || !right || before.is_some_and(is_punctuation))
+}
+
+/// Whether the marker at `pos` can close emphasis, by the CommonMark flanking rules
+fn can_close_emphasis(chars: &[char], pos: usize) -> bool {
+    let (left, right) = flanking(chars, pos);
+    let after = chars.get(pos + 1).copied();
+    right && (chars[pos] == '*' || !left || after.is_some_and(is_punctuation))
+}
+
+/// Whether the single marker at `pos` is left-flanking and right-flanking
+fn flanking(chars: &[char], pos: usize) -> (bool, bool) {
+    let backslashes = chars[..pos].iter().rev().take_while(|c| **c == '\\');
+    if backslashes.count() % 2 == 1 {
+        return (false, false);
+    }
+
+    // The start and end of a line count as whitespace.
+    let before = pos.checked_sub(1).map_or(' ', |before| chars[before]);
+    let after = chars.get(pos + 1).copied().unwrap_or(' ');
+    let flanks = |inner: char, outer: char| {
+        !inner.is_whitespace()
+            && (!is_punctuation(inner) || outer.is_whitespace() || is_punctuation(outer))
+    };
+    (flanks(after, before), flanks(before, after))
+}
+
+fn is_punctuation(c: char) -> bool {
+    !c.is_alphanumeric() && !c.is_whitespace()
+}
+
+/// Whether the emphasis from `start` to `end` begins or ends inside a word
+fn touches_word(chars: &[char], start: usize, end: usize) -> bool {
+    let before = start.checked_sub(1).map(|before| chars[before]);
+    let after = chars.get(end + 1).copied();
+    before.is_some_and(char::is_alphanumeric) || after.is_some_and(char::is_alphanumeric)
 }
 
 impl Default for MD049 {
@@ -641,5 +702,39 @@ And _another one_.
     fn test_md049_can_fix() {
         let rule = MD049::new();
         assert!(Rule::can_fix(&rule));
+    }
+
+    #[test]
+    fn test_md049_ignores_markers_that_do_not_set_a_style() {
+        for text in [
+            "Outliers fall outside Q1-1.5*IQR to Q3+1.5*IQR.",
+            "The result of 2 * 3 * 4 is 24.",
+            r"Escaped \*asterisks\* are literal.",
+            "Part of a word: un*frigging*believable.",
+        ] {
+            let content = format!("{text}\n\nText with _emphasis_ here.\n");
+            let document = Document::new(content, PathBuf::from("test.md")).unwrap();
+            let violations = MD049::new().check(&document).unwrap();
+            assert!(violations.is_empty(), "{text}: {violations:?}");
+        }
+    }
+
+    #[test]
+    fn test_md049_ignores_underscores_inside_words() {
+        let content = "Some *real* emphasis.\n\nCall snake_case_name, then _private_name_ok.\n";
+        let document = Document::new(content.to_string(), PathBuf::from("test.md")).unwrap();
+        let violations = MD049::new().check(&document).unwrap();
+
+        assert!(violations.is_empty(), "{violations:?}");
+    }
+
+    #[test]
+    fn test_md049_detects_emphasis_next_to_punctuation() {
+        let content = "Some *real* emphasis.\n\nIn parentheses (_one_), and quoted \"_two_\".\n";
+        let document = Document::new(content.to_string(), PathBuf::from("test.md")).unwrap();
+        let violations = MD049::new().check(&document).unwrap();
+
+        let columns: Vec<usize> = violations.iter().map(|v| v.column).collect();
+        assert_eq!(columns, [17, 37]);
     }
 }
