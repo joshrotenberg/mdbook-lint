@@ -149,23 +149,27 @@ impl MD060 {
     }
 
     /// Parse a table row into cells
+    ///
+    /// A pipe after a backslash is part of the cell, also inside a code span.
     fn parse_cells(&self, line: &str) -> Vec<String> {
         let trimmed = line.trim();
+        let mut content = trimmed.strip_prefix('|').unwrap_or(trimmed);
+        if let Some(inner) = content.strip_suffix('|')
+            && !inner.ends_with('\\')
+        {
+            content = inner;
+        }
 
-        // Handle leading/trailing pipes
-        let content = if let Some(stripped) = trimmed.strip_prefix('|') {
-            if let Some(inner) = stripped.strip_suffix('|') {
-                inner
-            } else {
-                stripped
+        let mut cells = Vec::new();
+        let mut start = 0;
+        for (pipe, _) in content.match_indices('|') {
+            if !content[..pipe].ends_with('\\') {
+                cells.push(content[start..pipe].to_string());
+                start = pipe + 1;
             }
-        } else if let Some(stripped) = trimmed.strip_suffix('|') {
-            stripped
-        } else {
-            trimmed
-        };
-
-        content.split('|').map(|s| s.to_string()).collect()
+        }
+        cells.push(content[start..].to_string());
+        cells
     }
 
     /// Detect the column style of a cell
@@ -650,5 +654,40 @@ Some more content.
     fn test_md060_can_fix() {
         let rule = MD060::new();
         assert!(!Rule::can_fix(&rule));
+    }
+
+    #[test]
+    fn test_md060_parse_cells_with_escaped_pipes() {
+        let rule = MD060::new();
+        assert_eq!(rule.parse_cells(r"| a \| b | c |"), [r" a \| b ", " c "]);
+        assert_eq!(rule.parse_cells(r"| `a\|b` | c |"), [r" `a\|b` ", " c "]);
+        assert_eq!(rule.parse_cells(r"| a | b \|"), [" a ", r" b \|"]);
+        assert_eq!(rule.parse_cells(r"a \| b | c"), [r"a \| b ", " c"]);
+        // The pipe is escaped even after an escaped backslash, as GFM parses it
+        assert_eq!(rule.parse_cells(r"| a \\| b | c |"), [r" a \\| b ", " c "]);
+    }
+
+    #[test]
+    fn test_md060_escaped_pipes_do_not_start_a_column() {
+        // Issue #515
+        let content = r#"| Function | Signature |
+|----------|-----------|
+| `length` | `array\|object\|string -> number` |
+| `abs` | `number -> number` |
+"#;
+        let violations = MD060::new().check(&create_test_document(content)).unwrap();
+        assert!(violations.is_empty(), "{violations:?}");
+    }
+
+    #[test]
+    fn test_md060_inconsistent_cell_after_escaped_pipe() {
+        let content = r#"| Type | Name |
+|------|------|
+| a \| b |c|
+"#;
+        let violations = MD060::new().check(&create_test_document(content)).unwrap();
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].line, 3);
+        assert!(violations[0].message.contains("in column 2"));
     }
 }
