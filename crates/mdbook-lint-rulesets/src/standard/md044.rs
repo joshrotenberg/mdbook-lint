@@ -9,12 +9,25 @@ use mdbook_lint_core::{
     Document,
     violation::{Severity, Violation},
 };
+use regex::{Captures, Regex};
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::LazyLock;
+
+/// An HTML opening or closing tag, as CommonMark defines them
+static HTML_TAG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"</?[A-Za-z][A-Za-z0-9-]*(?:\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:\s*=\s*(?:[^\s"'=<>`]+|'[^']*'|"[^"]*"))?)*\s*/?>"#,
+    )
+    .expect("Invalid regex")
+});
 
 /// Rule to check proper name capitalization
 pub struct MD044 {
     /// Map of lowercase names to their correct capitalization
     proper_names: HashMap<String, String>,
+    /// Whether to check names inside HTML tags
+    html_elements: bool,
 }
 
 impl MD044 {
@@ -72,13 +85,15 @@ impl MD044 {
         proper_names.insert("uri".to_string(), "URI".to_string());
         proper_names.insert("uuid".to_string(), "UUID".to_string());
 
-        Self { proper_names }
+        Self::with_names(proper_names)
     }
 
     /// Create a new MD044 rule with custom proper names
-    #[allow(dead_code)]
     pub fn with_names(proper_names: HashMap<String, String>) -> Self {
-        Self { proper_names }
+        Self {
+            proper_names,
+            html_elements: false,
+        }
     }
 
     /// Create MD044 from configuration
@@ -96,6 +111,14 @@ impl MD044 {
                         .insert(key.to_lowercase(), correct_name.to_string());
                 }
             }
+        }
+
+        if let Some(html_elements) = config
+            .get("html_elements")
+            .or_else(|| config.get("html-elements"))
+            .and_then(|value| value.as_bool())
+        {
+            rule.html_elements = html_elements;
         }
 
         rule
@@ -134,16 +157,8 @@ impl MD044 {
 
                 // Check word boundaries using character positions
                 let line_chars: Vec<char> = line.chars().collect();
-                let is_word_start = char_pos == 0
-                    || !line_chars
-                        .get(char_pos.saturating_sub(1))
-                        .unwrap_or(&' ')
-                        .is_alphanumeric();
-                let is_word_end = end_char_pos >= line_chars.len()
-                    || !line_chars
-                        .get(end_char_pos)
-                        .unwrap_or(&' ')
-                        .is_alphanumeric();
+                let is_word_start = !joins_word(line_chars.iter().take(char_pos).rev());
+                let is_word_end = !joins_word(line_chars.iter().skip(end_char_pos));
 
                 if is_word_start && is_word_end {
                     // Extract the actual text using character indices
@@ -166,10 +181,11 @@ impl MD044 {
 
                         // Skip if this appears to be in a code span or URL context
                         if !is_file_extension
+                            && !starts_dotted_name(line_chars.iter().skip(end_char_pos))
                             && !self.is_in_code_span(line, safe_byte_pos)
                             && !self.is_in_url_context(line, safe_byte_pos)
                         {
-                            matches.push((safe_byte_pos, actual_text, correct.clone()));
+                            matches.push((char_pos, actual_text, correct.clone()));
                         }
                     }
                 }
@@ -406,6 +422,37 @@ impl MD044 {
     }
 }
 
+/// Whether the characters next to a name make it part of a longer word
+///
+/// Underscores join an identifier such as `json_encode`, but not the emphasis in
+/// `_json_`, where no letter or digit follows them.
+fn joins_word<'a>(mut adjacent: impl Iterator<Item = &'a char>) -> bool {
+    adjacent
+        .find(|c| **c != '_')
+        .is_some_and(|c| c.is_alphanumeric())
+}
+
+/// Whether the characters after a name continue it as a domain or file name
+///
+/// A library name such as `vue.js` is still a proper name.
+fn starts_dotted_name<'a>(mut after: impl Iterator<Item = &'a char>) -> bool {
+    if after.next() != Some(&'.') {
+        return false;
+    }
+    let label: String = after.take_while(|c| c.is_alphanumeric()).collect();
+    !label.is_empty() && !label.eq_ignore_ascii_case("js")
+}
+
+/// Replace HTML tags with spaces, keeping line breaks and character positions
+fn mask_html_tags(content: &str) -> Cow<'_, str> {
+    HTML_TAG.replace_all(content, |tag: &Captures| {
+        tag[0]
+            .chars()
+            .map(|c| if c == '\n' { c } else { ' ' })
+            .collect::<String>()
+    })
+}
+
 impl Default for MD044 {
     fn default() -> Self {
         Self::new()
@@ -435,7 +482,12 @@ impl Rule for MD044 {
         _ast: Option<&'a comrak::nodes::AstNode<'a>>,
     ) -> Result<Vec<Violation>> {
         let mut violations = Vec::new();
-        let lines: Vec<&str> = document.content.lines().collect();
+        let content = if self.html_elements {
+            Cow::Borrowed(document.content.as_str())
+        } else {
+            mask_html_tags(&document.content)
+        };
+        let lines: Vec<&str> = content.lines().collect();
         let in_code_block = self.get_code_block_ranges(&lines);
 
         for (line_number, line) in lines.iter().enumerate() {
@@ -1008,5 +1060,65 @@ These should all be flagged since they're not in URLs.
 
         // Should have no violations - html is inside a URL
         assert_eq!(violations.len(), 0, "html in URL should not be flagged");
+    }
+
+    /// The names reported in `content`, in order
+    fn reported(rule: &MD044, content: &str) -> Vec<String> {
+        rule.check(&create_test_document(content))
+            .unwrap()
+            .iter()
+            .map(|v| v.message.split('\'').nth(1).unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn test_md044_names_inside_identifiers() {
+        let rule = MD044::new();
+        for content in ["## json_encode", "to_json", "parse_json_value", "json__v2"] {
+            assert!(reported(&rule, content).is_empty(), "{content}");
+        }
+    }
+
+    #[test]
+    fn test_md044_names_in_underscore_emphasis() {
+        let rule = MD044::new();
+        for content in ["Use _github_.", "Use __github__ now", "_github is here_"] {
+            assert_eq!(reported(&rule, content), ["github"], "{content}");
+        }
+    }
+
+    #[test]
+    fn test_md044_names_inside_domains() {
+        let rule = MD044::new();
+        assert!(reported(&rule, "[api.nasa.gov](https://api.nasa.gov/)").is_empty());
+        assert!(reported(&rule, "Sign in at github.com first.").is_empty());
+
+        assert_eq!(reported(&rule, "It returns json."), ["json"]);
+        assert_eq!(reported(&rule, "It returns json. Then"), ["json"]);
+        assert_eq!(reported(&rule, "Built with vue.js today"), ["vue"]);
+    }
+
+    #[test]
+    fn test_md044_html_elements() {
+        let content = "<a id=\"json\"></a>\n\n<img\n  alt=\"github logo\">\n\n<b>mysql</b>\n";
+
+        assert_eq!(reported(&MD044::new(), content), ["mysql"]);
+
+        let config = toml::from_str("html_elements = false").unwrap();
+        assert_eq!(reported(&MD044::from_config(&config), content), ["mysql"]);
+
+        let config = toml::from_str("html_elements = true").unwrap();
+        assert_eq!(
+            reported(&MD044::from_config(&config), content),
+            ["json", "github", "mysql"]
+        );
+    }
+
+    #[test]
+    fn test_md044_position_after_html_tag() {
+        let document = create_test_document("<b\ntitle=\"é\">x</b> github\n");
+        let violations = MD044::new().check(&document).unwrap();
+        assert_eq!(violations.len(), 1);
+        assert_eq!((violations[0].line, violations[0].column), (2, 17));
     }
 }
