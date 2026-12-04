@@ -18,3 +18,7 @@ pr-run-mode = "plan"
 # workflow as out of date, and dist generate would revert the edit. Reapply
 # the edit by hand after upgrading cargo-dist.
 allow-dirty = ["ci"]
+
+# dist 0.30.3 builds this target on macos-14, which GitHub has retired.
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15"
