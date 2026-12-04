@@ -439,13 +439,38 @@ fn starts_dotted_name<'a>(mut after: impl Iterator<Item = &'a char>) -> bool {
     if after.next() != Some(&'.') {
         return false;
     }
-    let label: String = after.take_while(|c| c.is_alphanumeric()).collect();
-    !label.is_empty() && !label.eq_ignore_ascii_case("js")
+    let rest: String = after
+        .take_while(|c| c.is_alphanumeric() || **c == '.')
+        .collect();
+    let labels = rest.trim_end_matches('.');
+    labels.starts_with(char::is_alphanumeric) && !labels.eq_ignore_ascii_case("js")
 }
 
 /// Replace HTML tags with spaces, keeping line breaks and character positions
+///
+/// A tag cannot cross a blank line or a code fence, so each block is masked on its own.
 fn mask_html_tags(content: &str) -> Cow<'_, str> {
-    HTML_TAG.replace_all(content, |tag: &Captures| {
+    let mut masked = String::with_capacity(content.len());
+    let mut block_start = 0;
+    let mut line_start = 0;
+
+    for line in content.split_inclusive('\n') {
+        let line_end = line_start + line.len();
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            masked.push_str(&mask_tags_in_block(&content[block_start..line_start]));
+            masked.push_str(line);
+            block_start = line_end;
+        }
+        line_start = line_end;
+    }
+    masked.push_str(&mask_tags_in_block(&content[block_start..]));
+
+    Cow::Owned(masked)
+}
+
+fn mask_tags_in_block(block: &str) -> Cow<'_, str> {
+    HTML_TAG.replace_all(block, |tag: &Captures| {
         tag[0]
             .chars()
             .map(|c| if c == '\n' { c } else { ' ' })
@@ -1093,7 +1118,11 @@ These should all be flagged since they're not in URLs.
         assert!(reported(&rule, "[api.nasa.gov](https://api.nasa.gov/)").is_empty());
         assert!(reported(&rule, "Sign in at github.com first.").is_empty());
 
+        assert!(reported(&rule, "See vue.js.org for more.").is_empty());
+
         assert_eq!(reported(&rule, "It returns json."), ["json"]);
+        assert_eq!(reported(&rule, "It returns json...then stops"), ["json"]);
+        assert_eq!(reported(&rule, "Built with vue.js."), ["vue"]);
         assert_eq!(reported(&rule, "It returns json. Then"), ["json"]);
         assert_eq!(reported(&rule, "Built with vue.js today"), ["vue"]);
     }
@@ -1120,5 +1149,15 @@ These should all be flagged since they're not in URLs.
         let violations = MD044::new().check(&document).unwrap();
         assert_eq!(violations.len(), 1);
         assert_eq!((violations[0].line, violations[0].column), (2, 17));
+    }
+
+    #[test]
+    fn test_md044_unclosed_tag_does_not_hide_later_text() {
+        let rule = MD044::new();
+        let fenced = "```html\n<a title=\"\n```\nUse github.\n\nThe end\">\n\nUse mysql.\n";
+        assert_eq!(reported(&rule, fenced), ["github", "mysql"]);
+
+        let paragraph = "An open <a title=\"\n\nUse github.\n\nThe end\">\n";
+        assert_eq!(reported(&rule, paragraph), ["github"]);
     }
 }
