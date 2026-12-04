@@ -22,6 +22,7 @@
 //! [defined]: https://example.com
 //! ```
 
+use super::literal_code::mask_brackets;
 use comrak::nodes::AstNode;
 use mdbook_lint_core::error::Result;
 use mdbook_lint_core::{
@@ -183,7 +184,8 @@ impl MD052 {
     fn check_reference_labels(&self, document: &Document) -> Vec<Violation> {
         let mut violations = Vec::new();
         let defined_labels = self.collect_defined_labels(document);
-        let mut parser = LinkParser::new(document.content.as_bytes(), self.shortcut_syntax);
+        let masked = mask_brackets(&document.content);
+        let mut parser = LinkParser::new(masked.as_bytes(), self.shortcut_syntax);
 
         while let Some(link) = parser.next_link() {
             match link {
@@ -1658,5 +1660,24 @@ The letter *o* can be [oː] or [ɔ].
 "#;
 
         assert_no_violations(MD052::new(), content);
+    }
+
+    #[test]
+    fn test_literal_code_is_not_a_reference() {
+        assert_no_violations(
+            MD052::new(),
+            "| index | <code>foo[*][0]</code> |\n\nWrapped <code>a +\nfoo[*][0]</code> element.\n",
+        );
+    }
+
+    #[test]
+    fn test_reference_after_literal_code_is_checked() {
+        let violations = assert_violation_count(
+            MD052::new(),
+            "See <code>foo[*][0]</code> and [text][missing].\n",
+            1,
+        );
+        assert!(violations[0].message.contains("'missing'"));
+        assert_eq!((violations[0].line, violations[0].column), (1, 32));
     }
 }
