@@ -49,7 +49,15 @@ impl MD038 {
                         let content = &chars[content_start..content_end];
 
                         // Check for violations
-                        if self.has_unnecessary_spaces(content) {
+                        if self.has_unnecessary_spaces(content) && !is_padded(content) {
+                            // These spaces are part of the rendered code
+                            violations.push(self.create_violation(
+                                "Spaces inside code span elements".to_string(),
+                                line_number,
+                                start + 1, // Convert to 1-based column
+                                Severity::Warning,
+                            ));
+                        } else if self.has_unnecessary_spaces(content) {
                             // Create fix by removing spaces
                             let fixed_content = self.fix_code_span_content(content);
                             let backticks = "`".repeat(backtick_count);
@@ -220,6 +228,17 @@ impl MD038 {
         }
 
         in_code_block
+    }
+}
+
+/// Whether `content` has exactly one space at each end
+///
+/// CommonMark strips that pair, so removing it does not change the rendered code.
+fn is_padded(content: &[char]) -> bool {
+    match content {
+        [' ', first, .., last, ' '] => !first.is_whitespace() && !last.is_whitespace(),
+        [' ', only, ' '] => !only.is_whitespace(),
+        _ => false,
     }
 }
 
@@ -433,38 +452,31 @@ With spaces only: ` `.
     }
 
     #[test]
-    fn test_md038_fix_leading_space() {
-        let content = "Here is some ` code` with leading space.\n";
-        let document = Document::new(content.to_string(), PathBuf::from("test.md")).unwrap();
-        let rule = MD038;
-        let violations = rule.check(&document).unwrap();
+    fn test_md038_significant_spaces_have_no_fix() {
+        for span in [
+            "` code`",
+            "`-- :name `",
+            "`  code  `",
+            "`  code `",
+            "`\tcode\t`",
+        ] {
+            let content = format!("Here is some {span} with spaces.\n");
+            let document = Document::new(content, PathBuf::from("test.md")).unwrap();
+            let violations = MD038.check(&document).unwrap();
 
-        assert_eq!(violations.len(), 1);
-        assert!(violations[0].fix.is_some());
-
-        let fix = violations[0].fix.as_ref().unwrap();
-        assert_eq!(fix.description, "Remove spaces inside code span");
-        assert_eq!(
-            fix.replacement,
-            Some("Here is some `code` with leading space.\n".to_string())
-        );
+            assert_eq!(violations.len(), 1, "{span}");
+            assert!(violations[0].fix.is_none(), "{span}");
+        }
     }
 
     #[test]
-    fn test_md038_fix_trailing_space() {
-        let content = "Here is some `code ` with trailing space.\n";
+    fn test_md038_fix_single_character() {
+        let content = "Press ` q ` to quit.\n";
         let document = Document::new(content.to_string(), PathBuf::from("test.md")).unwrap();
-        let rule = MD038;
-        let violations = rule.check(&document).unwrap();
-
-        assert_eq!(violations.len(), 1);
-        assert!(violations[0].fix.is_some());
+        let violations = MD038.check(&document).unwrap();
 
         let fix = violations[0].fix.as_ref().unwrap();
-        assert_eq!(
-            fix.replacement,
-            Some("Here is some `code` with trailing space.\n".to_string())
-        );
+        assert_eq!(fix.replacement.as_deref(), Some("Press `q` to quit.\n"));
     }
 
     #[test]
@@ -485,23 +497,6 @@ With spaces only: ` `.
     }
 
     #[test]
-    fn test_md038_fix_multiple_spaces() {
-        let content = "Multiple: `   code   ` here.\n";
-        let document = Document::new(content.to_string(), PathBuf::from("test.md")).unwrap();
-        let rule = MD038;
-        let violations = rule.check(&document).unwrap();
-
-        assert_eq!(violations.len(), 1);
-        assert!(violations[0].fix.is_some());
-
-        let fix = violations[0].fix.as_ref().unwrap();
-        assert_eq!(
-            fix.replacement,
-            Some("Multiple: `code` here.\n".to_string())
-        );
-    }
-
-    #[test]
     fn test_md038_fix_multiple_in_line() {
         let content = "Bad: ` code1` and `code2 ` and ` code3 `.\n";
         let document = Document::new(content.to_string(), PathBuf::from("test.md")).unwrap();
@@ -510,10 +505,9 @@ With spaces only: ` `.
 
         assert_eq!(violations.len(), 3);
 
-        // All should have fixes
-        for violation in &violations {
-            assert!(violation.fix.is_some());
-        }
+        // Only the span with a space at each end can be fixed
+        let fixable: Vec<bool> = violations.iter().map(|v| v.fix.is_some()).collect();
+        assert_eq!(fixable, [false, false, true]);
     }
 
     #[test]
