@@ -15,6 +15,8 @@ use std::collections::HashMap;
 pub struct MD044 {
     /// Map of lowercase names to their correct capitalization
     proper_names: HashMap<String, String>,
+    /// Whether to check names inside fenced code blocks
+    code_blocks: bool,
 }
 
 impl MD044 {
@@ -72,13 +74,15 @@ impl MD044 {
         proper_names.insert("uri".to_string(), "URI".to_string());
         proper_names.insert("uuid".to_string(), "UUID".to_string());
 
-        Self { proper_names }
+        Self::with_names(proper_names)
     }
 
     /// Create a new MD044 rule with custom proper names
-    #[allow(dead_code)]
     pub fn with_names(proper_names: HashMap<String, String>) -> Self {
-        Self { proper_names }
+        Self {
+            proper_names,
+            code_blocks: false,
+        }
     }
 
     /// Create MD044 from configuration
@@ -98,6 +102,25 @@ impl MD044 {
             }
         }
 
+        // An empty array is the documented default, so it keeps the built-in names
+        if let Some(names) = config.get("names").and_then(|value| value.as_array())
+            && !names.is_empty()
+        {
+            rule.proper_names = names
+                .iter()
+                .filter_map(|name| name.as_str())
+                .map(|name| (name.to_lowercase(), name.to_string()))
+                .collect();
+        }
+
+        if let Some(code_blocks) = config
+            .get("code_blocks")
+            .or_else(|| config.get("code-blocks"))
+            .and_then(|value| value.as_bool())
+        {
+            rule.code_blocks = code_blocks;
+        }
+
         rule
     }
 
@@ -108,7 +131,12 @@ impl MD044 {
     }
 
     /// Check a line for proper name violations
-    fn check_line_names(&self, line: &str, line_number: usize) -> Vec<Violation> {
+    fn check_line_names(
+        &self,
+        line: &str,
+        line_number: usize,
+        in_code_block: bool,
+    ) -> Vec<Violation> {
         let mut violations = Vec::new();
 
         // Skip empty lines
@@ -123,11 +151,8 @@ impl MD044 {
             // Use a simpler, more reliable approach: search in the original line
             // and use character indices to ensure we don't break Unicode characters
             let line_lower = line.to_lowercase();
-            let mut search_start = 0;
 
-            while let Some(byte_pos) = line_lower[search_start..].find(incorrect_lower) {
-                let absolute_byte_pos = search_start + byte_pos;
-
+            for (absolute_byte_pos, _) in line_lower.match_indices(incorrect_lower.as_str()) {
                 // Convert byte position to character index safely
                 let char_pos = line[..absolute_byte_pos].chars().count();
                 let end_char_pos = char_pos + incorrect_lower.chars().count();
@@ -166,16 +191,13 @@ impl MD044 {
 
                         // Skip if this appears to be in a code span or URL context
                         if !is_file_extension
-                            && !self.is_in_code_span(line, safe_byte_pos)
+                            && (in_code_block || !self.is_in_code_span(line, safe_byte_pos))
                             && !self.is_in_url_context(line, safe_byte_pos)
                         {
                             matches.push((safe_byte_pos, actual_text, correct.clone()));
                         }
                     }
                 }
-
-                // Move search position forward, making sure to advance by at least one byte
-                search_start = absolute_byte_pos + 1;
             }
         }
 
@@ -387,10 +409,8 @@ impl MD044 {
         let mut in_fenced_block = false;
 
         for (i, line) in lines.iter().enumerate() {
-            let trimmed = line.trim();
-
             // Check for fenced code blocks
-            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            if is_code_fence(line) {
                 in_fenced_block = !in_fenced_block;
                 in_code_block[i] = true;
                 continue;
@@ -410,6 +430,12 @@ impl Default for MD044 {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Whether a line opens or closes a fenced code block
+fn is_code_fence(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with("```") || trimmed.starts_with("~~~")
 }
 
 impl Rule for MD044 {
@@ -441,12 +467,13 @@ impl Rule for MD044 {
         for (line_number, line) in lines.iter().enumerate() {
             let line_number = line_number + 1;
 
-            // Skip lines inside code blocks
-            if in_code_block[line_number - 1] {
+            // Skip code fences, and lines inside code blocks unless configured
+            let in_code_block = in_code_block[line_number - 1];
+            if in_code_block && (!self.code_blocks || is_code_fence(line)) {
                 continue;
             }
 
-            violations.extend(self.check_line_names(line, line_number));
+            violations.extend(self.check_line_names(line, line_number, in_code_block));
         }
 
         Ok(violations)
@@ -461,6 +488,16 @@ mod tests {
 
     fn create_test_document(content: &str) -> Document {
         Document::new(content.to_string(), PathBuf::from("test.md")).unwrap()
+    }
+
+    /// The line and name of each violation in `content`, with MD044 set up by `config`
+    fn check_with_config(config: &str, content: &str) -> Vec<(usize, String)> {
+        let rule = MD044::from_config(&toml::from_str(config).unwrap());
+        rule.check(&create_test_document(content))
+            .unwrap()
+            .iter()
+            .map(|v| (v.line, v.message.split('\'').nth(1).unwrap().to_string()))
+            .collect()
     }
 
     #[test]
@@ -564,6 +601,49 @@ This should flag mycompany and someapi.
         assert_eq!(violations.len(), 4); // 2 on each line
         assert!(violations[0].message.contains("MyCompany"));
         assert!(violations[1].message.contains("SomeAPI"));
+    }
+
+    #[test]
+    fn test_md044_names_array() {
+        let content = "Use zorble and github here.";
+        let zorble = [(1, "zorble".to_string())];
+        let github = [(1, "github".to_string())];
+
+        assert_eq!(check_with_config(r#"names = ["Zorble"]"#, content), zorble);
+        assert_eq!(
+            check_with_config(r#"names = { zorble = "Zorble" }"#, content),
+            zorble
+        );
+
+        // The documented default keeps the built-in names
+        assert_eq!(check_with_config("names = []", content), github);
+    }
+
+    #[test]
+    fn test_md044_names_array_non_ascii() {
+        assert_eq!(
+            check_with_config(r#"names = ["Élan"]"#, "Use élan and Élan here."),
+            [(1, "élan".to_string())]
+        );
+    }
+
+    #[test]
+    fn test_md044_code_blocks_option() {
+        let content = "Use github.\n\n```json\nmysql `redis`\n```\n\nUse `docker`.\n";
+        let outside = [(1, "github".to_string())];
+
+        assert_eq!(check_with_config("", content), outside);
+        assert_eq!(check_with_config("code_blocks = false", content), outside);
+
+        // Backticks are plain text in a code block, and the fence is not its content
+        assert_eq!(
+            check_with_config("code_blocks = true", content),
+            [
+                (1, "github".to_string()),
+                (4, "mysql".to_string()),
+                (4, "redis".to_string())
+            ]
+        );
     }
 
     #[test]
