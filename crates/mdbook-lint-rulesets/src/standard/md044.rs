@@ -3,21 +3,22 @@
 //! This rule checks that proper names (like company names, product names, etc.)
 //! are capitalized correctly throughout the document.
 
+use super::literal_code::code_span_length;
 use mdbook_lint_core::error::Result;
 use mdbook_lint_core::rule::{Rule, RuleCategory, RuleMetadata};
 use mdbook_lint_core::{
     Document,
     violation::{Severity, Violation},
 };
-use regex::{Captures, Regex};
+use regex::Regex;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-/// An HTML opening or closing tag, as CommonMark defines them
+/// An HTML opening or closing tag at the start of the text, as CommonMark defines them
 static HTML_TAG: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"</?[A-Za-z][A-Za-z0-9-]*(?:\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:\s*=\s*(?:[^\s"'=<>`]+|'[^']*'|"[^"]*"))?)*\s*/?>"#,
+        r#"^</?[A-Za-z][A-Za-z0-9-]*(?:\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:\s*=\s*(?:[^\s"'=<>`]+|'[^']*'|"[^"]*"))?)*\s*/?>"#,
     )
     .expect("Invalid regex")
 });
@@ -26,6 +27,8 @@ static HTML_TAG: LazyLock<Regex> = LazyLock::new(|| {
 pub struct MD044 {
     /// Map of lowercase names to their correct capitalization
     proper_names: HashMap<String, String>,
+    /// Whether to check names inside fenced code blocks
+    code_blocks: bool,
     /// Whether to check names inside HTML tags
     html_elements: bool,
 }
@@ -92,6 +95,7 @@ impl MD044 {
     pub fn with_names(proper_names: HashMap<String, String>) -> Self {
         Self {
             proper_names,
+            code_blocks: false,
             html_elements: false,
         }
     }
@@ -113,6 +117,25 @@ impl MD044 {
             }
         }
 
+        // An empty array is the documented default, so it keeps the built-in names
+        if let Some(names) = config.get("names").and_then(|value| value.as_array())
+            && !names.is_empty()
+        {
+            rule.proper_names = names
+                .iter()
+                .filter_map(|name| name.as_str())
+                .map(|name| (name.to_lowercase(), name.to_string()))
+                .collect();
+        }
+
+        if let Some(code_blocks) = config
+            .get("code_blocks")
+            .or_else(|| config.get("code-blocks"))
+            .and_then(|value| value.as_bool())
+        {
+            rule.code_blocks = code_blocks;
+        }
+
         if let Some(html_elements) = config
             .get("html_elements")
             .or_else(|| config.get("html-elements"))
@@ -131,7 +154,12 @@ impl MD044 {
     }
 
     /// Check a line for proper name violations
-    fn check_line_names(&self, line: &str, line_number: usize) -> Vec<Violation> {
+    fn check_line_names(
+        &self,
+        line: &str,
+        line_number: usize,
+        in_code_block: bool,
+    ) -> Vec<Violation> {
         let mut violations = Vec::new();
 
         // Skip empty lines
@@ -183,7 +211,7 @@ impl MD044 {
                         // Skip if this appears to be in a code span or URL context
                         if !is_file_extension
                             && !starts_dotted_name(line_chars.iter().skip(end_char_pos))
-                            && !self.is_in_code_span(line, safe_byte_pos)
+                            && (in_code_block || !self.is_in_code_span(line, safe_byte_pos))
                             && !self.is_in_url_context(line, safe_byte_pos)
                         {
                             matches.push((char_pos, actual_text, correct.clone()));
@@ -401,10 +429,8 @@ impl MD044 {
         let mut in_fenced_block = false;
 
         for (i, line) in lines.iter().enumerate() {
-            let trimmed = line.trim();
-
             // Check for fenced code blocks
-            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            if is_code_fence(line) {
                 in_fenced_block = !in_fenced_block;
                 in_code_block[i] = true;
                 continue;
@@ -452,24 +478,74 @@ fn starts_dotted_name<'a>(mut after: impl Iterator<Item = &'a char>) -> bool {
     if after.next() != Some(&'.') {
         return false;
     }
-    let label: String = after.take_while(|c| c.is_alphanumeric()).collect();
-    !label.is_empty() && !label.eq_ignore_ascii_case("js")
+    let rest: String = after
+        .take_while(|c| c.is_alphanumeric() || **c == '.')
+        .collect();
+    let labels = rest.trim_end_matches('.');
+    labels.starts_with(char::is_alphanumeric) && !labels.eq_ignore_ascii_case("js")
 }
 
 /// Replace HTML tags with spaces, keeping line breaks and character positions
+///
+/// A tag cannot cross a blank line or a code fence, so each block is masked on its own.
 fn mask_html_tags(content: &str) -> Cow<'_, str> {
-    HTML_TAG.replace_all(content, |tag: &Captures| {
-        tag[0]
-            .chars()
-            .map(|c| if c == '\n' { c } else { ' ' })
-            .collect::<String>()
-    })
+    let mut masked = String::with_capacity(content.len());
+    let mut block_start = 0;
+    let mut line_start = 0;
+
+    for line in content.split_inclusive('\n') {
+        let line_end = line_start + line.len();
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            masked.push_str(&mask_tags_in_block(&content[block_start..line_start]));
+            masked.push_str(line);
+            block_start = line_end;
+        }
+        line_start = line_end;
+    }
+    masked.push_str(&mask_tags_in_block(&content[block_start..]));
+
+    Cow::Owned(masked)
+}
+
+/// Replace the HTML tags in one block, leaving code spans and escaped characters
+fn mask_tags_in_block(block: &str) -> String {
+    let mut masked = String::with_capacity(block.len());
+    let mut rest = block;
+
+    while let Some(next) = rest.find(['`', '<', '\\']) {
+        masked.push_str(&rest[..next]);
+        rest = &rest[next..];
+
+        let tag = HTML_TAG.find(rest);
+        let length = match rest.as_bytes()[0] {
+            b'`' => code_span_length(rest),
+            b'<' => tag.map_or(1, |tag| tag.end()),
+            _ => rest.chars().take(2).map(char::len_utf8).sum(),
+        };
+        let (token, after) = rest.split_at(length);
+        if tag.is_some() {
+            masked.extend(token.chars().map(|c| if c == '\n' { c } else { ' ' }));
+        } else {
+            masked.push_str(token);
+        }
+        rest = after;
+    }
+
+    masked.push_str(rest);
+    masked
 }
 
 impl Default for MD044 {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Whether a line opens or closes a fenced code block
+fn is_code_fence(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with("```") || trimmed.starts_with("~~~")
 }
 
 impl Rule for MD044 {
@@ -506,12 +582,13 @@ impl Rule for MD044 {
         for (line_number, line) in lines.iter().enumerate() {
             let line_number = line_number + 1;
 
-            // Skip lines inside code blocks
-            if in_code_block[line_number - 1] {
+            // Skip code fences, and lines inside code blocks unless configured
+            let in_code_block = in_code_block[line_number - 1];
+            if in_code_block && (!self.code_blocks || is_code_fence(line)) {
                 continue;
             }
 
-            violations.extend(self.check_line_names(line, line_number));
+            violations.extend(self.check_line_names(line, line_number, in_code_block));
         }
 
         Ok(violations)
@@ -526,6 +603,16 @@ mod tests {
 
     fn create_test_document(content: &str) -> Document {
         Document::new(content.to_string(), PathBuf::from("test.md")).unwrap()
+    }
+
+    /// The line and name of each violation in `content`, with MD044 set up by `config`
+    fn check_with_config(config: &str, content: &str) -> Vec<(usize, String)> {
+        let rule = MD044::from_config(&toml::from_str(config).unwrap());
+        rule.check(&create_test_document(content))
+            .unwrap()
+            .iter()
+            .map(|v| (v.line, v.message.split('\'').nth(1).unwrap().to_string()))
+            .collect()
     }
 
     #[test]
@@ -629,6 +716,49 @@ This should flag mycompany and someapi.
         assert_eq!(violations.len(), 4); // 2 on each line
         assert!(violations[0].message.contains("MyCompany"));
         assert!(violations[1].message.contains("SomeAPI"));
+    }
+
+    #[test]
+    fn test_md044_names_array() {
+        let content = "Use zorble and github here.";
+        let zorble = [(1, "zorble".to_string())];
+        let github = [(1, "github".to_string())];
+
+        assert_eq!(check_with_config(r#"names = ["Zorble"]"#, content), zorble);
+        assert_eq!(
+            check_with_config(r#"names = { zorble = "Zorble" }"#, content),
+            zorble
+        );
+
+        // The documented default keeps the built-in names
+        assert_eq!(check_with_config("names = []", content), github);
+    }
+
+    #[test]
+    fn test_md044_names_array_non_ascii() {
+        assert_eq!(
+            check_with_config(r#"names = ["Élan"]"#, "Use élan and Élan here."),
+            [(1, "élan".to_string())]
+        );
+    }
+
+    #[test]
+    fn test_md044_code_blocks_option() {
+        let content = "Use github.\n\n```json\nmysql `redis`\n```\n\nUse `docker`.\n";
+        let outside = [(1, "github".to_string())];
+
+        assert_eq!(check_with_config("", content), outside);
+        assert_eq!(check_with_config("code_blocks = false", content), outside);
+
+        // Backticks are plain text in a code block, and the fence is not its content
+        assert_eq!(
+            check_with_config("code_blocks = true", content),
+            [
+                (1, "github".to_string()),
+                (4, "mysql".to_string()),
+                (4, "redis".to_string())
+            ]
+        );
     }
 
     #[test]
@@ -1106,7 +1236,11 @@ These should all be flagged since they're not in URLs.
         assert!(reported(&rule, "[api.nasa.gov](https://api.nasa.gov/)").is_empty());
         assert!(reported(&rule, "Sign in at github.com first.").is_empty());
 
+        assert!(reported(&rule, "See vue.js.org for more.").is_empty());
+
         assert_eq!(reported(&rule, "It returns json."), ["json"]);
+        assert_eq!(reported(&rule, "It returns json...then stops"), ["json"]);
+        assert_eq!(reported(&rule, "Built with vue.js."), ["vue"]);
         assert_eq!(reported(&rule, "It returns json. Then"), ["json"]);
         assert_eq!(reported(&rule, "Built with vue.js today"), ["vue"]);
     }
@@ -1133,6 +1267,25 @@ These should all be flagged since they're not in URLs.
         let violations = MD044::new().check(&document).unwrap();
         assert_eq!(violations.len(), 1);
         assert_eq!((violations[0].line, violations[0].column), (2, 17));
+    }
+
+    #[test]
+    fn test_md044_unclosed_tag_does_not_hide_later_text() {
+        let rule = MD044::new();
+        let fenced = "```html\n<a title=\"\n```\nUse github.\n\nThe end\">\n\nUse mysql.\n";
+        assert_eq!(reported(&rule, fenced), ["github", "mysql"]);
+
+        let paragraph = "An open <a title=\"\n\nUse github.\n\nThe end\">\n";
+        assert_eq!(reported(&rule, paragraph), ["github"]);
+
+        for content in [
+            "Type `<a title=\"`, use github, then `\">`.",
+            "Type ``<a title=\"``, use github, then `\">`.",
+            "Type ````a ``` <a title=\"````.\nUse github, then `\">`.",
+            "Type \\<a title=\", use github, then \">.",
+        ] {
+            assert_eq!(reported(&rule, content), ["github"], "{content}");
+        }
     }
 
     /// The column and name of each violation in `content`, in order
