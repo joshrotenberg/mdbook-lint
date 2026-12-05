@@ -167,18 +167,22 @@ impl MD044 {
             return violations;
         }
 
-        // Find all matches and their positions first - using Unicode-safe approach
+        // Find all matches and their positions first
         let mut matches = Vec::new();
+        let line_lower = line.to_lowercase();
+        let lower_offsets = lowercase_offsets(line);
 
         for (incorrect_lower, correct) in &self.proper_names {
-            // Use a simpler, more reliable approach: search in the original line
-            // and use character indices to ensure we don't break Unicode characters
-            let line_lower = line.to_lowercase();
-
-            for (absolute_byte_pos, _) in line_lower.match_indices(incorrect_lower.as_str()) {
-                // Convert byte position to character index safely
-                let char_pos = line[..absolute_byte_pos].chars().count();
-                let end_char_pos = char_pos + incorrect_lower.chars().count();
+            for (lower_start, name) in line_lower.match_indices(incorrect_lower.as_str()) {
+                // Convert the match to character indices in the original line, skipping
+                // one that covers only part of a character's lowercase form
+                let lower_end = lower_start + name.len();
+                let (Ok(char_pos), Ok(end_char_pos)) = (
+                    lower_offsets.binary_search(&lower_start),
+                    lower_offsets.binary_search(&lower_end),
+                ) else {
+                    continue;
+                };
 
                 // Check word boundaries using character positions
                 let line_chars: Vec<char> = line.chars().collect();
@@ -440,6 +444,21 @@ impl MD044 {
 
         in_code_block
     }
+}
+
+/// The byte offset in `line.to_lowercase()` where each character of `line` starts,
+/// followed by the length of the lowercased text
+///
+/// Lowercasing can change a character's byte length, so these differ from the offsets
+/// in `line` itself.
+fn lowercase_offsets(line: &str) -> Vec<usize> {
+    let mut offsets = vec![0];
+    let mut end = 0;
+    for c in line.chars() {
+        end += c.to_lowercase().map(char::len_utf8).sum::<usize>();
+        offsets.push(end);
+    }
+    offsets
 }
 
 /// Whether the characters next to a name make it part of a longer word
@@ -1267,5 +1286,46 @@ These should all be flagged since they're not in URLs.
         ] {
             assert_eq!(reported(&rule, content), ["github"], "{content}");
         }
+    }
+
+    /// The column and name of each violation in `content`, in order
+    fn reported_columns(content: &str) -> Vec<(usize, String)> {
+        MD044::new()
+            .check(&create_test_document(content))
+            .unwrap()
+            .into_iter()
+            .map(|v| (v.column, v.message.split('\'').nth(1).unwrap().to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn test_md044_lowercase_longer_than_original_before_multibyte() {
+        assert_eq!(
+            reported_columns("Use İİİİ ip→ here and github."),
+            [(10, "ip".to_string()), (23, "github".to_string())]
+        );
+    }
+
+    #[test]
+    fn test_md044_lowercase_longer_than_original() {
+        assert_eq!(
+            reported_columns("İstanbul github here."),
+            [(10, "github".to_string())]
+        );
+    }
+
+    #[test]
+    fn test_md044_lowercase_shorter_than_original() {
+        // The Kelvin sign is 3 bytes and lowercases to a 1-byte `k`
+        assert_eq!(
+            reported_columns("At 5 \u{212A} github runs."),
+            [(8, "github".to_string())]
+        );
+    }
+
+    #[test]
+    fn test_md044_match_ending_inside_a_lowercased_character() {
+        // `İ` lowercases to `i` and a combining dot, so this is not `api`
+        assert!(reported_columns("The APİ here.").is_empty());
     }
 }
