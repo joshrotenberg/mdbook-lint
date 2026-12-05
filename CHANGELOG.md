@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.16.4] - 2026-12-05
+
+### Bug Fixes
+- *(rules)* Map MD044 matches to the original line ([#538](https://github.com/joshrotenberg/mdbook-lint/pull/538)) ([c847c1d](https://github.com/joshrotenberg/mdbook-lint/commit/c847c1d8740ff501478c6062a50e5deac4f4adb9))
+- *(rules)* Keep MD044 tag masking within one block ([#539](https://github.com/joshrotenberg/mdbook-lint/pull/539)) ([21cb684](https://github.com/joshrotenberg/mdbook-lint/commit/21cb6847a0029dc629a8847b75055251250c3f1c))
+- *(rules)* Read MD044 names arrays and code_blocks ([#537](https://github.com/joshrotenberg/mdbook-lint/pull/537)) ([83ea666](https://github.com/joshrotenberg/mdbook-lint/commit/83ea666eba63db7620b3302f395c34f6fe21c16e))
+- *(rules)* Honor escaped pipes in MD060 (closes #515) ([#536](https://github.com/joshrotenberg/mdbook-lint/pull/536)) ([65a95f3](https://github.com/joshrotenberg/mdbook-lint/commit/65a95f329e5741c8afa14411308f6e8e4a9eb94f))
+- *(rules)* Skip identifiers, domains and HTML tags in MD044 (closes #514) ([#535](https://github.com/joshrotenberg/mdbook-lint/pull/535)) ([f6ffe8c](https://github.com/joshrotenberg/mdbook-lint/commit/f6ffe8c48db006a1810198b94d860ba2b537c630))
+- *(rules)* Limit MDBOOK004 to chapter titles ([#534](https://github.com/joshrotenberg/mdbook-lint/pull/534)) ([2f3fe29](https://github.com/joshrotenberg/mdbook-lint/commit/2f3fe298af6cb6fa1837defb0a302944b1e8db72))
+- *(rules)* Apply frontmatter line offset in MD042, MD045, MD051, MD059, MDBOOK004 ([#511](https://github.com/joshrotenberg/mdbook-lint/pull/511)) ([0bcb929](https://github.com/joshrotenberg/mdbook-lint/commit/0bcb9296f98223557ac11083d1a21bf8dd3528ae))
+
+
+
 ## [0.16.3] - 2026-12-04
 
 ### Bug Fixes
