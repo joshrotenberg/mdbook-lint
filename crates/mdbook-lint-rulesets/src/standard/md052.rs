@@ -529,12 +529,13 @@ impl<'a> LinkParser<'a> {
                 }
                 b'[' if !self.in_code_block && !self.in_inline_math && !self.in_display_math => {
                     // Check for wiki-link syntax [[text]] - skip if next char is also [
+                    let start = self.pos;
                     if self.peek_byte(1) == Some(b'[') {
                         self.skip_wiki_link();
                     } else if let Some(link) = self.try_parse_link() {
                         return Some(link);
                     } else {
-                        self.pos += 1;
+                        self.advance_past_failed_parse(start);
                     }
                 }
                 b'!' if !self.in_code_block && !self.in_inline_math && !self.in_display_math => {
@@ -543,10 +544,11 @@ impl<'a> LinkParser<'a> {
                         self.pos += 1; // Skip '!'
                         self.skip_wiki_link();
                     } else if self.peek_byte(1) == Some(b'[') {
+                        let start = self.pos;
                         if let Some(image) = self.try_parse_image() {
                             return Some(image);
                         } else {
-                            self.pos += 1;
+                            self.advance_past_failed_parse(start);
                         }
                     } else {
                         self.pos += 1;
@@ -565,6 +567,17 @@ impl<'a> LinkParser<'a> {
             }
         }
         None
+    }
+
+    /// Resume scanning after `try_parse_link` or `try_parse_image` returned `None`
+    ///
+    /// A failed parse can stop on the newline that ends the line, as in
+    /// `tags: [a, b]` or an unclosed `[`. That byte must be left for `next_link`
+    /// to count, so the position only moves when the parse made no progress.
+    fn advance_past_failed_parse(&mut self, start: usize) {
+        if self.pos <= start {
+            self.pos = start + 1;
+        }
     }
 
     /// Handle $ delimiter for math blocks
@@ -1679,5 +1692,46 @@ The letter *o* can be [oː] or [ɔ].
         );
         assert!(violations[0].message.contains("'missing'"));
         assert_eq!((violations[0].line, violations[0].column), (1, 32));
+    }
+
+    #[test]
+    fn test_line_ending_in_bracketed_text_keeps_line_numbers() {
+        // Issue #507: a line ending in `]` used to swallow its newline
+        let content = "# T\n\nSee [note]\n\n[ref link][missing]\n";
+        let violation = assert_single_violation(MD052::new(), content);
+        assert_eq!((violation.line, violation.column), (5, 1));
+    }
+
+    #[test]
+    fn test_unclosed_bracket_keeps_line_numbers() {
+        let content = "# T\n\nSee [unclosed\n\n[ref link][missing]\n";
+        let violation = assert_single_violation(MD052::new(), content);
+        assert_eq!((violation.line, violation.column), (5, 1));
+    }
+
+    #[test]
+    fn test_unclosed_image_bracket_keeps_line_numbers() {
+        let content = "# T\n\nSee ![unclosed\n\n![alt][missing]\n";
+        let violation = assert_single_violation(MD052::new(), content);
+        assert_eq!((violation.line, violation.column), (5, 1));
+    }
+
+    #[test]
+    fn test_heading_array_notation_at_line_end_keeps_line_numbers() {
+        let content = "## Matrix[row][col]\n\n[ref link][missing]\n";
+        let violation = assert_single_violation(MD052::new(), content);
+        assert_eq!((violation.line, violation.column), (3, 1));
+    }
+
+    #[test]
+    fn test_frontmatter_flow_sequence_keeps_line_numbers() {
+        // Issue #507: `tags: [a, b]` in frontmatter put the violation one line early
+        let plain = "---\ntitle: T\nb: 2\n---\n\n# T\n\n[ref link][missing-ref]\n";
+        let flow = "---\ntitle: T\ntags: [a, b]\n---\n\n# T\n\n[ref link][missing-ref]\n";
+        let flow_first = "---\ntags: [a, b]\ntitle: T\n---\n\n# T\n\n[ref link][missing-ref]\n";
+        for content in [plain, flow, flow_first] {
+            let violation = assert_single_violation(MD052::new(), content);
+            assert_eq!(violation.line, 8, "wrong line for:\n{content}");
+        }
     }
 }
