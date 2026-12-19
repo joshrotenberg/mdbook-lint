@@ -58,11 +58,12 @@ impl MD058 {
         node: &'a AstNode<'a>,
         violations: &mut Vec<Violation>,
         document: &Document,
+        offset: usize,
     ) {
         if let NodeValue::Table(_) = &node.data.borrow().value {
             let data = node.data.borrow();
-            let start_line = data.sourcepos.start.line;
-            let ast_end_line = data.sourcepos.end.line;
+            let start_line = data.sourcepos.start.line + offset;
+            let ast_end_line = data.sourcepos.end.line + offset;
             drop(data); // Release borrow before accessing document
 
             let lines: Vec<&str> = document.content.lines().collect();
@@ -113,7 +114,7 @@ impl MD058 {
 
         // Continue walking through child nodes
         for child in node.children() {
-            self.check_node(child, violations, document);
+            self.check_node(child, violations, document, offset);
         }
     }
 }
@@ -141,7 +142,8 @@ impl AstRule for MD058 {
 
     fn check_ast<'a>(&self, document: &Document, ast: &'a AstNode<'a>) -> Result<Vec<Violation>> {
         let mut violations = Vec::new();
-        self.check_node(ast, &mut violations, document);
+        let offset = document.frontmatter_ast_offset(ast);
+        self.check_node(ast, &mut violations, document, offset);
         Ok(violations)
     }
 }
@@ -478,5 +480,53 @@ Text after.
             0,
             "Should not flag pipes in list items as tables: {violations:?}"
         );
+    }
+
+    /// Lints `body` plain and behind YAML frontmatter, asserting every
+    /// violation, and every Fix range, moves down by exactly the frontmatter
+    /// height, and that applying the fixes leaves the frontmatter intact (#546).
+    #[test]
+    fn test_md058_frontmatter_offset() {
+        use mdbook_lint_core::rule::Rule;
+
+        let frontmatter = "---\ntitle: T\ntags: [a, b]\n---\n\n";
+        let offset = frontmatter.matches('\n').count();
+        let lint = |content: &str| {
+            let document = mdbook_lint_core::Document::new(
+                content.to_string(),
+                std::path::PathBuf::from("test.md"),
+            )
+            .unwrap();
+            MD058.check(&document).unwrap()
+        };
+
+        let body = "# T\n\nText.\n\n| a | b |\n| - | - |\n| 1 | 2 |\nAfter.\n";
+        let shifted_content = format!("{frontmatter}{body}");
+        let plain = lint(body);
+        let shifted = lint(&shifted_content);
+
+        assert_eq!(plain.len(), 1, "plain body: {plain:?}");
+        assert_eq!(plain.len(), shifted.len(), "with frontmatter: {shifted:?}");
+        for (p, s) in plain.iter().zip(&shifted) {
+            assert_eq!(s.line, p.line + offset, "violation line not offset");
+            match (&p.fix, &s.fix) {
+                (Some(pf), Some(sf)) => {
+                    assert_eq!(
+                        sf.start.line,
+                        pf.start.line + offset,
+                        "fix start not offset"
+                    );
+                    assert_eq!(sf.end.line, pf.end.line + offset, "fix end not offset");
+                    assert_eq!(sf.replacement, pf.replacement);
+                }
+                (None, None) => {}
+                _ => panic!("fix presence differs with frontmatter"),
+            }
+        }
+
+        let engine = mdbook_lint_core::LintEngine::new();
+        let (plain_fixed, _) = engine.apply_fixes(body, &plain);
+        let (shifted_fixed, _) = engine.apply_fixes(&shifted_content, &shifted);
+        assert_eq!(shifted_fixed, format!("{frontmatter}{plain_fixed}"));
     }
 }
