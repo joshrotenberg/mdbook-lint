@@ -98,6 +98,38 @@ fn test_fix_deduplicates_closed_heading_spacing_edits() {
 }
 
 #[test]
+fn test_fix_makes_progress_on_overlapping_fixes() {
+    // MD032 and MD004 both start an edit at 4:1. Skipping both on every run
+    // left the file unchanged forever; each run must now apply at least one.
+    let temp_dir = TempDir::new().unwrap();
+    let test_file = temp_dir.path().join("test.md");
+    fs::write(&test_file, "# T\n\n* one\n- two\n").unwrap();
+
+    let run = || {
+        cli_command()
+            .arg("lint")
+            .arg("--standard-only")
+            .arg("--fix")
+            .arg("--no-backup")
+            .arg(&test_file)
+            .assert();
+    };
+
+    run();
+    assert_ne!(
+        fs::read_to_string(&test_file).unwrap(),
+        "# T\n\n* one\n- two\n",
+        "the first run must apply one of the overlapping fixes"
+    );
+
+    run();
+    assert_eq!(
+        fs::read_to_string(&test_file).unwrap(),
+        "# T\n\n* one\n\n* two\n"
+    );
+}
+
+#[test]
 fn test_fix_with_remaining_violations() {
     // Test fix behavior when some violations cannot be fixed
     let temp_dir = TempDir::new().unwrap();
@@ -105,7 +137,7 @@ fn test_fix_with_remaining_violations() {
 
     fs::write(
         &test_file,
-        "# Test Document  \n\n\n\nThis has trailing spaces.   \n\n\n",
+        "# Test Document\n\nThis has trailing spaces.   \n\n[click here](https://example.com)\n",
     )
     .unwrap();
 
@@ -115,7 +147,7 @@ fn test_fix_with_remaining_violations() {
         .arg(&test_file)
         .assert();
 
-    // Should succeed but show remaining violations
+    // Should succeed but show remaining violations (MD059 has no fix)
     assert
         .success()
         .stdout(contains("Fixed"))
@@ -123,15 +155,15 @@ fn test_fix_with_remaining_violations() {
         .stdout(contains("Found"))
         .stdout(contains("warning(s)"));
 
-    // Verify trailing spaces were fixed but multiple blank lines remain
+    // Verify trailing spaces were fixed but the non-descriptive link remains
     let fixed_content = fs::read_to_string(&test_file).unwrap();
     assert!(
         !fixed_content.contains("spaces.   "),
         "Trailing spaces should be removed"
     );
     assert!(
-        fixed_content.contains("\n\n\n"),
-        "Multiple blank lines should remain (not fixable)"
+        fixed_content.contains("[click here](https://example.com)"),
+        "The non-descriptive link should remain (not fixable)"
     );
 }
 
