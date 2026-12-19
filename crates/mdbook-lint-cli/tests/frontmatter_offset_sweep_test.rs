@@ -17,9 +17,8 @@ use mdbook_lint_rulesets::{MdBookRuleProvider, StandardRuleProvider};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-/// Rules that do not yet offset their lines correctly. Tracked by #546.
-/// May only shrink.
-const KNOWN_FAILURES: &[&str] = &["MD046", "MD048", "MD058", "MDBOOK002"];
+/// Rules that do not yet offset their lines correctly. May only shrink.
+const KNOWN_FAILURES: &[&str] = &[];
 
 /// Rules whose violations legitimately change with frontmatter.
 ///
