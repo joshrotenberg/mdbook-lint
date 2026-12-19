@@ -37,7 +37,11 @@ const FRONTMATTER: &str = "---\ntitle: T\ntags: [a, b]\n---\n\n";
 fn fixture() -> String {
     let path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/frontmatter_offset/body.md");
-    std::fs::read_to_string(&path).expect("fixture reads")
+    // A Windows checkout may convert the fixture to CRLF. Mixing that with the
+    // LF frontmatter would change how the document parses, not the offsets.
+    std::fs::read_to_string(&path)
+        .expect("fixture reads")
+        .replace("\r\n", "\n")
 }
 
 fn registry() -> PluginRegistry {
