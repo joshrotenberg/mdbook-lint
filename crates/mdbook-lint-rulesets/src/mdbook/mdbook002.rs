@@ -85,7 +85,14 @@ impl AstRule for MDBOOK002 {
         document: &Document,
         ast: &'a comrak::nodes::AstNode<'a>,
     ) -> mdbook_lint_core::error::Result<Vec<Violation>> {
-        self.check_ast_nodes(document, ast)
+        // AST positions start after any frontmatter; report source lines.
+        // These violations carry no fixes, so only the line needs moving.
+        let offset = document.frontmatter_ast_offset(ast);
+        let mut violations = self.check_ast_nodes(document, ast)?;
+        for violation in &mut violations {
+            violation.line += offset;
+        }
+        Ok(violations)
     }
 }
 
@@ -884,5 +891,53 @@ mod tests {
         assert!(violations[0].message.contains("./nonexistent.html"));
 
         Ok(())
+    }
+
+    /// Lints `body` plain and behind YAML frontmatter, asserting every
+    /// violation, and every Fix range, moves down by exactly the frontmatter
+    /// height, and that applying the fixes leaves the frontmatter intact (#546).
+    #[test]
+    fn test_mdbook002_frontmatter_offset() {
+        use mdbook_lint_core::rule::Rule;
+
+        let frontmatter = "---\ntitle: T\ntags: [a, b]\n---\n\n";
+        let offset = frontmatter.matches('\n').count();
+        let lint = |content: &str| {
+            let document = mdbook_lint_core::Document::new(
+                content.to_string(),
+                std::path::PathBuf::from("test.md"),
+            )
+            .unwrap();
+            MDBOOK002::default().check(&document).unwrap()
+        };
+
+        let body = "# T\n\nSee [missing](./missing-chapter.md).\n";
+        let shifted_content = format!("{frontmatter}{body}");
+        let plain = lint(body);
+        let shifted = lint(&shifted_content);
+
+        assert_eq!(plain.len(), 1, "plain body: {plain:?}");
+        assert_eq!(plain.len(), shifted.len(), "with frontmatter: {shifted:?}");
+        for (p, s) in plain.iter().zip(&shifted) {
+            assert_eq!(s.line, p.line + offset, "violation line not offset");
+            match (&p.fix, &s.fix) {
+                (Some(pf), Some(sf)) => {
+                    assert_eq!(
+                        sf.start.line,
+                        pf.start.line + offset,
+                        "fix start not offset"
+                    );
+                    assert_eq!(sf.end.line, pf.end.line + offset, "fix end not offset");
+                    assert_eq!(sf.replacement, pf.replacement);
+                }
+                (None, None) => {}
+                _ => panic!("fix presence differs with frontmatter"),
+            }
+        }
+
+        let engine = mdbook_lint_core::LintEngine::new();
+        let (plain_fixed, _) = engine.apply_fixes(body, &plain);
+        let (shifted_fixed, _) = engine.apply_fixes(&shifted_content, &shifted);
+        assert_eq!(shifted_fixed, format!("{frontmatter}{plain_fixed}"));
     }
 }

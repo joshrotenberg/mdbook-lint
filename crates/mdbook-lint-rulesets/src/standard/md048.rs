@@ -78,10 +78,10 @@ impl MD048 {
     }
 
     /// Get line and column position for a node
-    fn get_position<'a>(&self, node: &'a AstNode<'a>) -> (usize, usize) {
+    fn get_position<'a>(&self, node: &'a AstNode<'a>, offset: usize) -> (usize, usize) {
         let data = node.data.borrow();
         let pos = data.sourcepos;
-        (pos.start.line, pos.start.column)
+        (pos.start.line + offset, pos.start.column)
     }
 
     /// Walk AST and find all fence style violations
@@ -91,6 +91,7 @@ impl MD048 {
         document: &Document,
         violations: &mut Vec<Violation>,
         expected_style: &mut Option<FenceStyle>,
+        offset: usize,
     ) {
         if let NodeValue::CodeBlock(_) = &node.data.borrow().value
             && let Some(current_style) = self.get_fence_style(node)
@@ -98,7 +99,7 @@ impl MD048 {
             if let Some(expected) = expected_style {
                 // Check consistency with established style
                 if *expected != current_style {
-                    let (line, column) = self.get_position(node);
+                    let (line, column) = self.get_position(node, offset);
                     let expected_char = match expected {
                         FenceStyle::Backtick => "`",
                         FenceStyle::Tilde => "~",
@@ -177,7 +178,7 @@ impl MD048 {
 
         // Recursively check children
         for child in node.children() {
-            self.check_node(child, document, violations, expected_style);
+            self.check_node(child, document, violations, expected_style, offset);
         }
     }
 }
@@ -217,7 +218,8 @@ impl AstRule for MD048 {
             FenceStyle::Consistent => None, // Detect from first usage
         };
 
-        self.check_node(ast, document, &mut violations, &mut expected_style);
+        let offset = document.frontmatter_ast_offset(ast);
+        self.check_node(ast, document, &mut violations, &mut expected_style, offset);
         Ok(violations)
     }
 }
@@ -546,5 +548,53 @@ print("hello")
     fn test_md048_can_fix() {
         let rule = MD048::new();
         assert!(mdbook_lint_core::AstRule::can_fix(&rule));
+    }
+
+    /// Lints `body` plain and behind YAML frontmatter, asserting every
+    /// violation, and every Fix range, moves down by exactly the frontmatter
+    /// height, and that applying the fixes leaves the frontmatter intact (#546).
+    #[test]
+    fn test_md048_frontmatter_offset() {
+        use mdbook_lint_core::rule::Rule;
+
+        let frontmatter = "---\ntitle: T\ntags: [a, b]\n---\n\n";
+        let offset = frontmatter.matches('\n').count();
+        let lint = |content: &str| {
+            let document = mdbook_lint_core::Document::new(
+                content.to_string(),
+                std::path::PathBuf::from("test.md"),
+            )
+            .unwrap();
+            MD048::new().check(&document).unwrap()
+        };
+
+        let body = "# T\n\n```\na\n```\n\n~~~\nb\n~~~\n";
+        let shifted_content = format!("{frontmatter}{body}");
+        let plain = lint(body);
+        let shifted = lint(&shifted_content);
+
+        assert_eq!(plain.len(), 1, "plain body: {plain:?}");
+        assert_eq!(plain.len(), shifted.len(), "with frontmatter: {shifted:?}");
+        for (p, s) in plain.iter().zip(&shifted) {
+            assert_eq!(s.line, p.line + offset, "violation line not offset");
+            match (&p.fix, &s.fix) {
+                (Some(pf), Some(sf)) => {
+                    assert_eq!(
+                        sf.start.line,
+                        pf.start.line + offset,
+                        "fix start not offset"
+                    );
+                    assert_eq!(sf.end.line, pf.end.line + offset, "fix end not offset");
+                    assert_eq!(sf.replacement, pf.replacement);
+                }
+                (None, None) => {}
+                _ => panic!("fix presence differs with frontmatter"),
+            }
+        }
+
+        let engine = mdbook_lint_core::LintEngine::new();
+        let (plain_fixed, _) = engine.apply_fixes(body, &plain);
+        let (shifted_fixed, _) = engine.apply_fixes(&shifted_content, &shifted);
+        assert_eq!(shifted_fixed, format!("{frontmatter}{plain_fixed}"));
     }
 }
