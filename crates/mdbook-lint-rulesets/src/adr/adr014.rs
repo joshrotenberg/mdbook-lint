@@ -49,6 +49,30 @@ static TEMPLATE_PLACEHOLDER_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 /// only of an ellipsis is still caught, by the punctuation-only check below.
 static PLACEHOLDER_LITERALS: &[&str] = &["[insert", "<insert"];
 
+/// An H2 section: the text directly under its heading, and the text of each
+/// H3+ subsection.
+struct Section {
+    name: String,
+    line: usize,
+    body: String,
+    subsections: Vec<String>,
+}
+
+impl Section {
+    /// Real text directly under the heading is enough, whatever optional
+    /// subsections still hold. Placeholder text there, such as "TODO", marks
+    /// the section even if a subsection is filled. A section with no text of
+    /// its own is judged by its subsections: one of them must have real content.
+    fn is_placeholder(&self) -> bool {
+        if !self.body.trim().is_empty() {
+            return Adr014::is_placeholder_content(&self.body);
+        }
+        self.subsections
+            .iter()
+            .all(|s| Adr014::is_placeholder_content(s))
+    }
+}
+
 /// ADR014: Validates that ADR sections have meaningful content
 ///
 /// Checks that required sections (Context, Decision, etc.) are not empty
@@ -132,6 +156,17 @@ impl Adr014 {
         }
     }
 
+    /// Text of a heading node
+    fn heading_text<'a>(node: &'a AstNode<'a>) -> String {
+        let mut text = String::new();
+        for child in node.children() {
+            if let NodeValue::Text(t) = &child.data.borrow().value {
+                text.push_str(t);
+            }
+        }
+        text.trim().to_string()
+    }
+
     /// Recursively collect text content from a node and its descendants
     fn collect_text_content<'a>(node: &'a AstNode<'a>, content: &mut String) {
         let node_data = node.data.borrow();
@@ -192,10 +227,13 @@ impl Rule for Adr014 {
         let arena = comrak::Arena::new();
         let ast_node = document.parse_ast(&arena);
 
-        // Collect all H2 sections with their content
-        let mut sections: Vec<(String, usize, String)> = Vec::new(); // (name, line, content)
-        let mut current_section: Option<(String, usize)> = None;
-        let mut section_content = String::new();
+        // Collect all H2 sections. Each keeps the text directly under its
+        // heading separately from the text of each H3+ subsection, so a filled
+        // section is not judged by an optional subsection that still holds
+        // template guidance, such as MADR's `### Confirmation` (issue #487 in
+        // joshrotenberg/adrs).
+        let mut sections: Vec<Section> = Vec::new();
+        let mut current: Option<Section> = None;
 
         // Iterate over top-level children to find H2 sections
         for child in ast_node.children() {
@@ -203,46 +241,42 @@ impl Rule for Adr014 {
             let start_line = child_data.sourcepos.start.line;
 
             if let NodeValue::Heading(heading) = &child_data.value {
-                if heading.level == 2 {
-                    // Save previous section
-                    if let Some((name, line)) = current_section.take() {
-                        sections.push((name, line, section_content.clone()));
+                if heading.level <= 2 {
+                    if let Some(section) = current.take() {
+                        sections.push(section);
                     }
-
-                    // Extract heading text
-                    let mut heading_text = String::new();
-                    for text_child in child.children() {
-                        if let NodeValue::Text(text) = &text_child.data.borrow().value {
-                            heading_text.push_str(text);
-                        }
+                    if heading.level == 2 {
+                        current = Some(Section {
+                            name: Self::heading_text(child),
+                            line: start_line,
+                            body: String::new(),
+                            subsections: Vec::new(),
+                        });
                     }
-
-                    current_section = Some((heading_text.trim().to_string(), start_line));
-                    section_content.clear();
+                } else if let Some(section) = current.as_mut() {
+                    section.subsections.push(String::new());
                 }
-            } else if current_section.is_some() {
-                // Collect content from non-heading nodes
-                Self::collect_text_content(child, &mut section_content);
+            } else if let Some(section) = current.as_mut() {
+                let target = section.subsections.last_mut().unwrap_or(&mut section.body);
+                Self::collect_text_content(child, target);
             }
         }
 
         // Save final section
-        if let Some((name, line)) = current_section {
-            sections.push((name, line, section_content));
+        if let Some(section) = current {
+            sections.push(section);
         }
 
         // Check each section
-        for (section_name, section_line, content) in sections {
-            let section_lower = section_name.to_lowercase();
-            if required.iter().any(|r| section_lower.contains(r))
-                && Self::is_placeholder_content(&content)
-            {
+        for section in sections {
+            let section_lower = section.name.to_lowercase();
+            if required.iter().any(|r| section_lower.contains(r)) && section.is_placeholder() {
                 violations.push(self.create_violation(
                     format!(
                         "Section '## {}' appears to be empty or contains only placeholder text",
-                        section_name
+                        section.name
                     ),
-                    section_line,
+                    section.line,
                     1,
                     Severity::Warning,
                 ));
@@ -551,5 +585,104 @@ See Michael Nygard's article, linked above. For a lightweight ADR toolset, see N
             violations.is_empty(),
             "False positive on initial ADR #0001: {violations:?}"
         );
+    }
+
+    #[test]
+    fn test_filled_madr_decision_outcome_with_placeholder_confirmation() {
+        // MADR template as written by `adrs new --format madr` with a decision
+        // and consequences given: the optional Confirmation subsection still
+        // holds template guidance.
+        let content = r#"---
+status: accepted
+date: 2024-01-15
+---
+
+# Cache sessions in Redis
+
+## Context and Problem Statement
+
+Sessions are stored in process memory and lost on every deploy.
+
+## Decision Outcome
+
+We will store sessions in Redis with a 24 hour TTL.
+
+<!-- This is an optional element. Feel free to remove. -->
+### Consequences
+
+Sessions survive deploys. Redis becomes a runtime dependency.
+
+<!-- This is an optional element. Feel free to remove. -->
+### Confirmation
+
+{Describe how the implementation/compliance of the ADR can/will be confirmed. Is there any automated or manual fitness function?}
+"#;
+        let doc = create_test_document(content);
+        let violations = Adr014::default().check(&doc).unwrap();
+        assert!(
+            violations.is_empty(),
+            "A filled Decision Outcome should not be flagged: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn test_placeholder_body_is_flagged_even_with_filled_subsection() {
+        let content = r#"---
+status: accepted
+date: 2024-01-15
+---
+
+# Cache sessions in Redis
+
+## Context and Problem Statement
+
+Sessions are lost on every deploy.
+
+## Decision Outcome
+
+TODO: record the decision.
+
+### Consequences
+
+Sessions survive deploys.
+"#;
+        let doc = create_test_document(content);
+        let violations = Adr014::default().check(&doc).unwrap();
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        assert!(violations[0].message.contains("Decision Outcome"));
+    }
+
+    #[test]
+    fn test_section_without_body_is_judged_by_subsections() {
+        let filled = r#"# 1. Pick a queue
+
+Date: 2024-01-15
+
+## Status
+
+Accepted
+
+## Context
+
+We need a queue.
+
+## Decision
+
+### Broker
+
+We will use RabbitMQ.
+
+## Consequences
+
+Ops must run RabbitMQ.
+"#;
+        let doc = create_test_document(filled);
+        assert!(Adr014::default().check(&doc).unwrap().is_empty());
+
+        let stubbed = filled.replace("We will use RabbitMQ.", "TODO");
+        let doc = create_test_document(&stubbed);
+        let violations = Adr014::default().check(&doc).unwrap();
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        assert!(violations[0].message.contains("Decision"));
     }
 }
