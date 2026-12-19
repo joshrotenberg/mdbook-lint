@@ -1170,7 +1170,7 @@ fn run_cli_mode(
 
                 if !unfixed.is_empty() {
                     eprintln!(
-                        "Skipped {} conflicting or invalid fix(es) in {}",
+                        "Skipped {} overlapping or invalid fix(es) in {} (run fix again to apply overlapping fixes)",
                         unfixed.len(),
                         file_path
                     );

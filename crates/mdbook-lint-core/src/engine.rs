@@ -245,6 +245,10 @@ impl LintEngine {
     /// order to avoid offset issues. Returns the fixed content and a list of
     /// violations that could not be fixed.
     ///
+    /// When fixes overlap, the first one in source order is applied and the rest
+    /// are returned as unfixed. Re-linting the result and applying again picks
+    /// them up if they still apply.
+    ///
     /// # Example
     ///
     /// ```rust,ignore
@@ -290,37 +294,46 @@ impl LintEngine {
             });
         }
 
-        // Conflicting edits are unsafe to compose. Exact duplicates are safe and
-        // are applied once while marking every associated violation as fixed.
-        let mut conflicted = vec![false; planned.len()];
-        for left in 0..planned.len() {
-            for right in (left + 1)..planned.len() {
-                let a = &planned[left];
-                let b = &planned[right];
-                let duplicate =
-                    a.start == b.start && a.end == b.end && a.replacement == b.replacement;
-                let overlap = (a.start < b.end && b.start < a.end) || a.start == b.start;
-
-                if !duplicate && overlap {
-                    conflicted[left] = true;
-                    conflicted[right] = true;
-                }
-            }
-        }
+        // Overlapping edits are unsafe to compose. Accept them greedily in
+        // source order: an edit is applied only if it does not overlap one
+        // already accepted. The rest are returned as unfixed and are picked up
+        // when the caller re-lints the updated content, so a pair that conflicts
+        // on every pass still makes progress. Exact duplicates are applied once
+        // while marking every associated violation as fixed.
+        let mut order: Vec<usize> = (0..planned.len()).collect();
+        order.sort_by(|&a, &b| {
+            let (a, b) = (&planned[a], &planned[b]);
+            a.start
+                .cmp(&b.start)
+                .then_with(|| a.end.cmp(&b.end))
+                .then_with(|| a.violation_index.cmp(&b.violation_index))
+        });
 
         let mut unique_edits: Vec<&PlannedFix<'_>> = Vec::new();
         let mut applied_indices = std::collections::HashSet::new();
-        for (planned_index, edit) in planned.iter().enumerate() {
-            if conflicted[planned_index] {
-                continue;
-            }
-
-            applied_indices.insert(edit.violation_index);
-            if !unique_edits.iter().any(|existing| {
-                existing.start == edit.start
+        for planned_index in order {
+            let edit = &planned[planned_index];
+            let mut duplicate = false;
+            let mut overlap = false;
+            for existing in &unique_edits {
+                if existing.start == edit.start
                     && existing.end == edit.end
                     && existing.replacement == edit.replacement
-            }) {
+                {
+                    duplicate = true;
+                    break;
+                }
+                if (existing.start < edit.end && edit.start < existing.end)
+                    || existing.start == edit.start
+                {
+                    overlap = true;
+                }
+            }
+
+            if duplicate {
+                applied_indices.insert(edit.violation_index);
+            } else if !overlap {
+                applied_indices.insert(edit.violation_index);
                 unique_edits.push(edit);
             }
         }
@@ -873,7 +886,7 @@ mod tests {
     }
 
     #[test]
-    fn test_apply_fixes_skips_conflicting_ranges() {
+    fn test_apply_fixes_applies_first_of_conflicting_ranges() {
         let engine = LintEngine::new();
         let content = "### C#\ntext\n";
         let violations = vec![
@@ -908,8 +921,71 @@ mod tests {
         ];
 
         let (fixed, unfixed) = engine.apply_fixes(content, &violations);
-        assert_eq!(fixed, content);
-        assert_eq!(unfixed.len(), 2);
+        assert_eq!(fixed, "### C\n\ntext\n");
+        assert_eq!(unfixed.len(), 1);
+        assert_eq!(unfixed[0].rule_id, "MD020");
+    }
+
+    fn fix_violation(
+        rule_id: &str,
+        start: (usize, usize),
+        end: (usize, usize),
+        replacement: &str,
+    ) -> crate::Violation {
+        crate::Violation {
+            rule_id: rule_id.to_string(),
+            rule_name: "test".to_string(),
+            message: "test".to_string(),
+            line: start.0,
+            column: start.1,
+            severity: crate::Severity::Warning,
+            fix: Some(crate::violation::Fix {
+                description: "test".to_string(),
+                replacement: Some(replacement.to_string()),
+                start: crate::violation::Position {
+                    line: start.0,
+                    column: start.1,
+                },
+                end: crate::violation::Position {
+                    line: end.0,
+                    column: end.1,
+                },
+            }),
+        }
+    }
+
+    #[test]
+    fn test_apply_fixes_insertion_and_rewrite_at_same_position_make_progress() {
+        // MD032 inserts a blank line before line 4 and MD004 rewrites line 4,
+        // both starting at 4:1. Applying neither left `fix` stuck forever.
+        let engine = LintEngine::new();
+        let content = "# T\n\n* one\n- two\n";
+        let violations = vec![
+            fix_violation("MD004", (4, 1), (5, 1), "* two\n"),
+            fix_violation("MD032", (4, 1), (4, 1), "\n"),
+        ];
+
+        let (fixed, unfixed) = engine.apply_fixes(content, &violations);
+        assert_eq!(fixed, "# T\n\n* one\n\n- two\n");
+        assert_eq!(unfixed.len(), 1);
+        assert_eq!(unfixed[0].rule_id, "MD004");
+    }
+
+    #[test]
+    fn test_apply_fixes_keeps_non_overlapping_edits_around_a_conflict() {
+        let engine = LintEngine::new();
+        let content = "aaa\nbbb\nccc\n";
+        let violations = vec![
+            fix_violation("C", (3, 1), (3, 4), "CCC"),
+            fix_violation("B2", (2, 2), (2, 4), "XX"),
+            fix_violation("B1", (2, 1), (2, 3), "YY"),
+            fix_violation("A", (1, 1), (1, 4), "AAA"),
+        ];
+
+        let (fixed, unfixed) = engine.apply_fixes(content, &violations);
+        assert_eq!(fixed, "AAA\nYYb\nCCC\n");
+        assert_eq!(unfixed.len(), 1);
+        assert_eq!(unfixed[0].rule_id, "B2");
     }
 
     #[test]
