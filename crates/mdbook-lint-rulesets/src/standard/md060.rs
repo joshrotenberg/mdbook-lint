@@ -592,7 +592,7 @@ Some more content.
             style = "compact"
         };
 
-        let rule = MD060::from_config(&config);
+        let rule = MD060::from_config(&toml::Value::Table(config));
         assert_eq!(rule.style, ColumnStyle::Compact);
     }
 
@@ -602,7 +602,7 @@ Some more content.
             style = "aligned"
         };
 
-        let rule = MD060::from_config(&config);
+        let rule = MD060::from_config(&toml::Value::Table(config));
         assert_eq!(rule.style, ColumnStyle::Aligned);
     }
 
@@ -612,7 +612,7 @@ Some more content.
             style = "tight"
         };
 
-        let rule = MD060::from_config(&config);
+        let rule = MD060::from_config(&toml::Value::Table(config));
         assert_eq!(rule.style, ColumnStyle::Tight);
     }
 
@@ -622,7 +622,7 @@ Some more content.
             style = "any"
         };
 
-        let rule = MD060::from_config(&config);
+        let rule = MD060::from_config(&toml::Value::Table(config));
         assert_eq!(rule.style, ColumnStyle::Any);
     }
 
@@ -632,7 +632,7 @@ Some more content.
             style = "invalid_style"
         };
 
-        let rule = MD060::from_config(&config);
+        let rule = MD060::from_config(&toml::Value::Table(config));
         assert_eq!(rule.style, ColumnStyle::Consistent);
     }
 

@@ -26,7 +26,7 @@
 //! ├── Document(String)                - Document processing errors
 //! ├── Registry(String)                - Rule registry operations
 //! ├── Json(serde_json::Error)         - JSON serialization errors
-//! ├── Yaml(serde_yaml::Error)         - YAML serialization errors
+//! ├── Yaml(serde_norway::Error)         - YAML serialization errors
 //! └── Toml(toml::de::Error)           - TOML serialization errors
 //! ```
 //!
@@ -151,7 +151,7 @@ pub enum MdBookLintError {
 
     /// YAML serialization/deserialization errors
     #[error("YAML error: {0}")]
-    Yaml(#[from] serde_yaml::Error),
+    Yaml(#[from] serde_norway::Error),
 
     /// TOML serialization/deserialization errors
     #[error("TOML error: {0}")]

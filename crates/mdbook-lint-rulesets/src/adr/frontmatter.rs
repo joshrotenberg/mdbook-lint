@@ -105,7 +105,7 @@ pub fn parse_frontmatter(content: &str) -> Option<FrontmatterResult> {
     let yaml_content: String = lines[1..end_idx].join("\n");
 
     // Try to parse the YAML
-    let (frontmatter, error) = match serde_yaml::from_str::<AdrFrontmatter>(&yaml_content) {
+    let (frontmatter, error) = match serde_norway::from_str::<AdrFrontmatter>(&yaml_content) {
         Ok(fm) => (Some(fm), None),
         Err(e) => (
             None,

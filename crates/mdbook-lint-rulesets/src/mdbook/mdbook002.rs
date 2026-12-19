@@ -457,7 +457,7 @@ mod tests {
         // Images are not checked by default
         assert_eq!(MDBOOK002::default().check(&document)?.len(), 0);
 
-        let rule = MDBOOK002::from_config(&toml::toml! { check_images = true });
+        let rule = MDBOOK002::from_config(&toml::Value::Table(toml::toml! { check_images = true }));
         let violations = rule.check(&document)?;
         assert_eq!(violations.len(), 1);
         assert!(violations[0].message.contains("Image path './missing.png'"));
@@ -478,7 +478,8 @@ mod tests {
         // External links are skipped by default
         assert_eq!(MDBOOK002::default().check(&document)?.len(), 0);
 
-        let rule = MDBOOK002::from_config(&toml::toml! { allow_external = false });
+        let rule =
+            MDBOOK002::from_config(&toml::Value::Table(toml::toml! { allow_external = false }));
         let violations = rule.check(&document)?;
         assert_eq!(violations.len(), 2);
         assert!(violations[0].message.contains("is not allowed"));
@@ -501,7 +502,8 @@ mod tests {
         // Same-document anchors are not checked by default
         assert_eq!(MDBOOK002::default().check(&document)?.len(), 0);
 
-        let rule = MDBOOK002::from_config(&toml::toml! { check_anchors = true });
+        let rule =
+            MDBOOK002::from_config(&toml::Value::Table(toml::toml! { check_anchors = true }));
         let violations = rule.check(&document)?;
         assert_eq!(violations.len(), 1);
         assert!(
@@ -521,18 +523,19 @@ mod tests {
         let content = "# Test Document\n\n[Cross file](./target.md#not-a-heading)\n";
         let document = create_test_document(content, "test.md", &temp_dir)?;
 
-        let rule = MDBOOK002::from_config(&toml::toml! { check_anchors = true });
+        let rule =
+            MDBOOK002::from_config(&toml::Value::Table(toml::toml! { check_anchors = true }));
         assert_eq!(rule.check(&document)?.len(), 0);
         Ok(())
     }
 
     #[test]
     fn test_mdbook002_kebab_case_config_keys() {
-        let rule = MDBOOK002::from_config(&toml::toml! {
+        let rule = MDBOOK002::from_config(&toml::Value::Table(toml::toml! {
             "check-anchors" = true
             "allow-external" = false
             "check-images" = true
-        });
+        }));
         assert!(rule.check_anchors);
         assert!(!rule.allow_external);
         assert!(rule.check_images);
