@@ -8,7 +8,7 @@ use mdbook_lint_core::error::Result;
 use mdbook_lint_core::rule::{AstRule, RuleCategory, RuleMetadata};
 use mdbook_lint_core::{
     Document,
-    violation::{Fix, Severity, Violation},
+    violation::{Fix, Position, Severity, Violation},
 };
 
 /// Rule to check that shell commands don't include dollar signs
@@ -77,54 +77,25 @@ impl AstRule for MD014 {
 
                                 let actual_line = base_line + line_idx + 1; // +1 because code block content starts on next line
 
-                                // Create fix by removing the $ prompt
-                                let fixed_line = if let Some(stripped) = trimmed.strip_prefix("$ ")
-                                {
-                                    stripped.to_string()
-                                } else if trimmed == "$" {
-                                    String::new()
-                                } else if let Some(stripped) = trimmed.strip_prefix('$') {
-                                    // Remove $ and any following space
-                                    stripped.trim_start().to_string()
-                                } else {
-                                    // Shouldn't happen, but handle gracefully
-                                    trimmed.to_string()
-                                };
-
-                                // Create a fixed version of the entire code block
-                                let line_ending =
-                                    document.line_ending(base_line + 1).unwrap_or("\n");
-                                let fixed_content = lines
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(idx, l)| {
-                                        if idx == line_idx {
-                                            fixed_line.as_str()
-                                        } else {
-                                            *l
-                                        }
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join(line_ending);
-
-                                // The fix needs to replace the entire code block content
-                                let end_line = base_line + lines.len();
-                                let fix = Fix::line_range_replacement(
-                                    "Remove dollar sign prompt from command",
-                                    fixed_content,
-                                    base_line + 1,
-                                    end_line,
-                                    lines.last().copied().unwrap_or(""),
-                                    document.line_ending(end_line),
+                                let message = format!(
+                                    "Shell command should not include dollar sign prompt: '{trimmed}'"
                                 );
 
-                                violations.push(self.create_violation_with_fix(
-                                    format!("Shell command should not include dollar sign prompt: '{trimmed}'"),
-                                    actual_line,
-                                    1,
-                                    Severity::Warning,
-                                    fix,
-                                ));
+                                match prompt_fix(document, actual_line, line) {
+                                    Some(fix) => violations.push(self.create_violation_with_fix(
+                                        message,
+                                        actual_line,
+                                        1,
+                                        Severity::Warning,
+                                        fix,
+                                    )),
+                                    None => violations.push(self.create_violation(
+                                        message,
+                                        actual_line,
+                                        1,
+                                        Severity::Warning,
+                                    )),
+                                }
                             }
                         }
                     }
@@ -134,6 +105,44 @@ impl AstRule for MD014 {
 
         Ok(violations)
     }
+}
+
+/// Build a fix that deletes the `$` prompt, and the spaces or tabs after it,
+/// from source line `source_line`.
+///
+/// `literal_line` is the code block's own text for that line. Container
+/// prefixes such as list indentation or `> ` appear only in the source line, so
+/// the prompt is located by matching the literal line against the end of the
+/// source line. Returns `None` when they do not match.
+fn prompt_fix(document: &Document, source_line: usize, literal_line: &str) -> Option<Fix> {
+    let source = document.lines.get(source_line.checked_sub(1)?)?;
+    let source = source.strip_suffix('\r').unwrap_or(source);
+    let prefix_len = source.len().checked_sub(literal_line.len())?;
+    if !source.ends_with(literal_line) || !source.is_char_boundary(prefix_len) {
+        return None;
+    }
+
+    let indent = literal_line.len() - literal_line.trim_start().len();
+    let after_indent = &literal_line[indent..];
+    let after_dollar = after_indent.strip_prefix('$')?;
+    let spaces = after_dollar.len() - after_dollar.trim_start_matches([' ', '\t']).len();
+
+    let dollar_byte = prefix_len + indent;
+    let start_column = source[..dollar_byte].chars().count() + 1;
+    let end_column = start_column + 1 + spaces;
+
+    Some(Fix {
+        description: "Remove dollar sign prompt from command".to_string(),
+        replacement: Some(String::new()),
+        start: Position {
+            line: source_line,
+            column: start_column,
+        },
+        end: Position {
+            line: source_line,
+            column: end_column,
+        },
+    })
 }
 
 /// Check if a command at the given index has output following it
@@ -603,6 +612,51 @@ $ cd /home
             let fix = violation.fix.as_ref().unwrap();
             assert_eq!(fix.description, "Remove dollar sign prompt from command");
         }
+    }
+
+    fn fix_all(content: &str) -> String {
+        let document = Document::new(content.to_string(), PathBuf::from("test.md")).unwrap();
+        let violations = MD014.check(&document).unwrap();
+        let (fixed, unfixed) =
+            mdbook_lint_core::LintEngine::new().apply_fixes(content, &violations);
+        assert!(unfixed.is_empty(), "unfixed: {unfixed:?}");
+        fixed
+    }
+
+    #[test]
+    fn test_md014_fixes_every_prompt_in_one_block() {
+        let content = "# T\n\n```bash\n$ ls\n$  pwd\n$cd /tmp\n```\n";
+        assert_eq!(fix_all(content), "# T\n\n```bash\nls\npwd\ncd /tmp\n```\n");
+    }
+
+    #[test]
+    fn test_md014_fix_keeps_list_indentation() {
+        let content = "# T\n\n- Step:\n\n  ```bash\n  $ ls\n  $ pwd\n  ```\n";
+        assert_eq!(
+            fix_all(content),
+            "# T\n\n- Step:\n\n  ```bash\n  ls\n  pwd\n  ```\n"
+        );
+    }
+
+    #[test]
+    fn test_md014_fix_keeps_blockquote_prefix() {
+        let content = "# T\n\n> ```sh\n> $ ls\n> ```\n";
+        assert_eq!(fix_all(content), "# T\n\n> ```sh\n> ls\n> ```\n");
+    }
+
+    #[test]
+    fn test_md014_fix_keeps_indentation_inside_block() {
+        let content = "# T\n\n```bash\n  $ ls\n```\n";
+        assert_eq!(fix_all(content), "# T\n\n```bash\n  ls\n```\n");
+    }
+
+    #[test]
+    fn test_md014_fix_with_crlf() {
+        let content = "# T\r\n\r\n```bash\r\n$ ls\r\n$ pwd\r\n```\r\n";
+        assert_eq!(
+            fix_all(content),
+            "# T\r\n\r\n```bash\r\nls\r\npwd\r\n```\r\n"
+        );
     }
 
     #[test]
