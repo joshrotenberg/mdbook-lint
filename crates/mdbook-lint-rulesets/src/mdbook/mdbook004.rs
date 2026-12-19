@@ -244,7 +244,8 @@ mod tests {
             .heading(1, "introduction")
             .build();
 
-        let rule = MDBOOK004::from_config(&toml::toml! { case_sensitive = false });
+        let rule =
+            MDBOOK004::from_config(&toml::Value::Table(toml::toml! { case_sensitive = false }));
         let violations = assert_violation_count(rule, &content, 1);
         assert_violation_contains_message(&violations, "Duplicate chapter title 'introduction'");
     }
@@ -260,14 +261,18 @@ mod tests {
         // Without the prefix configured these are distinct titles
         assert_no_violations(MDBOOK004::default(), &content);
 
-        let rule = MDBOOK004::from_config(&toml::toml! { ignore_prefixes = ["Chapter", "Part"] });
+        let rule = MDBOOK004::from_config(&toml::Value::Table(
+            toml::toml! { ignore_prefixes = ["Chapter", "Part"] },
+        ));
         let violations = assert_violation_count(rule, &content, 1);
         assert_violation_contains_message(&violations, "Duplicate chapter title 'Setup'");
     }
 
     #[test]
     fn test_mdbook004_ignore_prefixes_respect_case_sensitivity() {
-        let case_sensitive = MDBOOK004::from_config(&toml::toml! { ignore_prefixes = ["Chapter"] });
+        let case_sensitive = MDBOOK004::from_config(&toml::Value::Table(
+            toml::toml! { ignore_prefixes = ["Chapter"] },
+        ));
         // A prefix that differs in case is not stripped when comparison is case-sensitive
         assert_eq!(
             case_sensitive.comparison_key("chapter Setup"),
@@ -275,19 +280,19 @@ mod tests {
         );
         assert_eq!(case_sensitive.comparison_key("Chapter Setup"), "Setup");
 
-        let case_insensitive = MDBOOK004::from_config(&toml::toml! {
+        let case_insensitive = MDBOOK004::from_config(&toml::Value::Table(toml::toml! {
             ignore_prefixes = ["Chapter"]
             case_sensitive = false
-        });
+        }));
         assert_eq!(case_insensitive.comparison_key("chapter Setup"), "setup");
     }
 
     #[test]
     fn test_mdbook004_kebab_case_config_keys() {
-        let rule = MDBOOK004::from_config(&toml::toml! {
+        let rule = MDBOOK004::from_config(&toml::Value::Table(toml::toml! {
             "case-sensitive" = false
             "ignore-prefixes" = ["Ch."]
-        });
+        }));
         assert!(!rule.case_sensitive);
         assert_eq!(rule.ignore_prefixes, vec!["Ch.".to_string()]);
     }

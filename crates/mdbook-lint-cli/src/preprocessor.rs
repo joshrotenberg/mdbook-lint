@@ -306,7 +306,7 @@ impl Preprocessor for MdBookLint {
 }
 
 /// Parse preprocessor configuration from mdbook config
-fn parse_mdbook_config(config: &toml::value::Table) -> mdbook_lint_core::Result<Config> {
+fn parse_mdbook_config(config: &toml_mdbook::value::Table) -> mdbook_lint_core::Result<Config> {
     let mut preprocessor_config = Config::default();
 
     if let Some(preset) = config.get("preset") {
@@ -987,7 +987,7 @@ count threshold that is required by the linter for content validation.
 
     #[test]
     fn test_parse_mdbook_config_accepts_baseline_preset() {
-        let value: toml::Value = toml::from_str("preset = \"baseline\"\n").unwrap();
+        let value: toml_mdbook::Value = toml_mdbook::from_str("preset = \"baseline\"\n").unwrap();
         let config = parse_mdbook_config(value.as_table().unwrap()).unwrap();
 
         assert_eq!(config.preset, Some(RulePreset::Baseline));

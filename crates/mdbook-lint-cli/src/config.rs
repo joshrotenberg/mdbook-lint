@@ -183,7 +183,7 @@ impl Config {
 
     /// Parse configuration from a YAML string
     pub fn from_yaml_str(content: &str) -> Result<Self> {
-        serde_yaml::from_str(content).map_err(|e| {
+        serde_norway::from_str(content).map_err(|e| {
             MdBookLintError::config_error(format!("Failed to parse YAML configuration: {e}"))
         })
     }
@@ -203,7 +203,7 @@ impl Config {
 
     /// Serialize configuration to YAML string
     pub fn to_yaml_string(&self) -> Result<String> {
-        serde_yaml::to_string(self)
+        serde_norway::to_string(self)
             .map_err(|e| MdBookLintError::config_error(format!("Failed to serialize to YAML: {e}")))
     }
 

@@ -534,7 +534,9 @@ mod tests {
     fn test_mdbook003_draft_chapters_rejected_when_disallowed() {
         let content = "# Summary\n\n- [Draft Chapter]()\n";
         let doc = create_test_document(content, "SUMMARY.md");
-        let rule = MDBOOK003::from_config(&toml::toml! { allow_draft_chapters = false });
+        let rule = MDBOOK003::from_config(&toml::Value::Table(
+            toml::toml! { allow_draft_chapters = false },
+        ));
         let violations = rule.check(&doc).unwrap();
         assert_eq!(violations.len(), 1);
         assert!(
@@ -552,7 +554,9 @@ mod tests {
 
         assert_eq!(MDBOOK003::default().check(&doc).unwrap().len(), 0);
 
-        let rule = MDBOOK003::from_config(&toml::toml! { require_part_headers = true });
+        let rule = MDBOOK003::from_config(&toml::Value::Table(
+            toml::toml! { require_part_headers = true },
+        ));
         let violations = rule.check(&doc).unwrap();
         assert_eq!(violations.len(), 1);
         assert!(violations[0].message.contains("part header"));
@@ -562,7 +566,9 @@ mod tests {
     fn test_mdbook003_part_headers_requirement_satisfied() {
         let content = "# User Guide\n\n- [Installation](guide/installation.md)\n";
         let doc = create_test_document(content, "SUMMARY.md");
-        let rule = MDBOOK003::from_config(&toml::toml! { require_part_headers = true });
+        let rule = MDBOOK003::from_config(&toml::Value::Table(
+            toml::toml! { require_part_headers = true },
+        ));
         assert_eq!(rule.check(&doc).unwrap().len(), 0);
     }
 
@@ -575,7 +581,7 @@ mod tests {
         // Unlimited by default
         assert_eq!(MDBOOK003::default().check(&doc).unwrap().len(), 0);
 
-        let rule = MDBOOK003::from_config(&toml::toml! { max_depth = 2 });
+        let rule = MDBOOK003::from_config(&toml::Value::Table(toml::toml! { max_depth = 2 }));
         let violations = rule.check(&doc).unwrap();
         assert_eq!(violations.len(), 1);
         assert!(violations[0].message.contains("depth 3"));
@@ -585,11 +591,11 @@ mod tests {
 
     #[test]
     fn test_mdbook003_kebab_case_config_keys() {
-        let rule = MDBOOK003::from_config(&toml::toml! {
+        let rule = MDBOOK003::from_config(&toml::Value::Table(toml::toml! {
             "allow-draft-chapters" = false
             "require-part-headers" = true
             "max-depth" = 3
-        });
+        }));
         assert!(!rule.allow_draft_chapters);
         assert!(rule.require_part_headers);
         assert_eq!(rule.max_depth, Some(3));
