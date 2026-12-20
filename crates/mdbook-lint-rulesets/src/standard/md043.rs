@@ -74,11 +74,15 @@ impl MD043 {
         }
     }
 
-    /// Check if a heading text matches a required pattern
-    fn matches_pattern(&self, heading_text: &str, pattern: &str) -> bool {
-        // For now, implement exact match (case-insensitive)
-        // Could be extended to support regex patterns in the future
-        heading_text.trim().to_lowercase() == pattern.trim().to_lowercase()
+    /// Check if a heading matches a required pattern.
+    ///
+    /// A pattern written as an ATX heading (`## Usage`) must match both the
+    /// level and the text. A bare pattern (`Usage`) matches the text at any
+    /// level. Text comparison is case-insensitive.
+    fn matches_pattern(&self, heading_text: &str, level: usize, pattern: &str) -> bool {
+        let (pattern_level, pattern_text) = split_atx_pattern(pattern);
+        pattern_level.is_none_or(|required| required == level)
+            && heading_text.trim().to_lowercase() == pattern_text.trim().to_lowercase()
     }
 
     /// Walk AST and collect headings, then validate structure
@@ -93,6 +97,19 @@ impl MD043 {
         for child in node.children() {
             self.check_node(child, headings);
         }
+    }
+}
+
+/// Split `## Usage` into `(Some(2), "Usage")`. Patterns that are not ATX
+/// headings come back as `(None, pattern)`.
+fn split_atx_pattern(pattern: &str) -> (Option<usize>, &str) {
+    let trimmed = pattern.trim();
+    let hashes = trimmed.len() - trimmed.trim_start_matches('#').len();
+    let rest = &trimmed[hashes..];
+    if (1..=6).contains(&hashes) && (rest.is_empty() || rest.starts_with([' ', '\t'])) {
+        (Some(hashes), rest.trim())
+    } else {
+        (None, trimmed)
     }
 }
 
@@ -119,13 +136,16 @@ impl AstRule for MD043 {
         RuleMetadata::stable(RuleCategory::Structure).introduced_in("mdbook-lint v0.1.0")
     }
 
-    fn check_ast<'a>(&self, _document: &Document, ast: &'a AstNode<'a>) -> Result<Vec<Violation>> {
+    fn check_ast<'a>(&self, document: &Document, ast: &'a AstNode<'a>) -> Result<Vec<Violation>> {
         let mut violations = Vec::new();
 
         // If no required structure is configured, skip checking
         if self.headings.is_empty() {
             return Ok(violations);
         }
+
+        // comrak numbers lines after leading frontmatter as if the body began at line 1
+        let frontmatter_offset = document.frontmatter_ast_offset(ast);
 
         let mut document_headings = Vec::new();
         self.check_node(ast, &mut document_headings);
@@ -148,11 +168,11 @@ impl AstRule for MD043 {
         // Check each required heading
         for (i, required_heading) in self.headings.iter().enumerate() {
             if i < document_headings.len() {
-                let (line, actual_text, _level) = &document_headings[i];
-                if !self.matches_pattern(actual_text, required_heading) {
+                let (line, actual_text, level) = &document_headings[i];
+                if !self.matches_pattern(actual_text, *level, required_heading) {
                     violations.push(self.create_violation(
                         format!("Expected heading '{required_heading}' but found '{actual_text}'"),
-                        *line,
+                        *line + frontmatter_offset,
                         1,
                         Severity::Warning,
                     ));
@@ -172,6 +192,46 @@ mod tests {
 
     fn create_test_document(content: &str) -> Document {
         Document::new(content.to_string(), PathBuf::from("test.md")).unwrap()
+    }
+
+    #[test]
+    fn test_md043_atx_patterns_match_level_and_text() {
+        let rule = MD043::with_headings(vec![
+            "# Title".to_string(),
+            "## Introduction".to_string(),
+            "## Usage".to_string(),
+        ]);
+        let ok = create_test_document("# Title\n\n## Introduction\n\n## Usage\n");
+        assert!(rule.check(&ok).unwrap().is_empty());
+
+        let wrong_level = create_test_document("# Title\n\n### Introduction\n\n## Usage\n");
+        let violations = rule.check(&wrong_level).unwrap();
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].line, 3);
+    }
+
+    #[test]
+    fn test_md043_bare_patterns_match_any_level() {
+        let rule = MD043::with_headings(vec!["Title".to_string(), "Usage".to_string()]);
+        let doc = create_test_document("# Title\n\n### Usage\n");
+        assert!(rule.check(&doc).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_md043_frontmatter_offset() {
+        let rule = MD043::with_headings(vec!["# Title".to_string(), "## Usage".to_string()]);
+        let doc = create_test_document("---\ntitle: T\n---\n\n# Title\n\n## Other\n");
+        let violations = rule.check(&doc).unwrap();
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].line, 7);
+    }
+
+    #[test]
+    fn test_split_atx_pattern() {
+        assert_eq!(split_atx_pattern("## Usage"), (Some(2), "Usage"));
+        assert_eq!(split_atx_pattern("Usage"), (None, "Usage"));
+        assert_eq!(split_atx_pattern("#hashtag"), (None, "#hashtag"));
+        assert_eq!(split_atx_pattern("####### Seven"), (None, "####### Seven"));
     }
 
     #[test]

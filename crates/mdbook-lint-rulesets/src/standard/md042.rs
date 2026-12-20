@@ -53,11 +53,18 @@ impl MD042 {
     /// Walk AST and find all link violations
     fn check_node<'a>(&self, node: &'a AstNode<'a>, violations: &mut Vec<Violation>) {
         match &node.data.borrow().value {
-            NodeValue::Link(_) => {
-                if self.is_empty_link(node) {
+            NodeValue::Link(link) => {
+                let message = if self.is_empty_link(node) {
+                    Some("Found empty link")
+                } else if matches!(link.url.trim(), "" | "#") {
+                    Some("Found link with empty URL")
+                } else {
+                    None
+                };
+                if let Some(message) = message {
                     let (line, column) = self.get_position(node);
                     violations.push(self.create_violation(
-                        "Found empty link".to_string(),
+                        message.to_string(),
                         line,
                         column,
                         Severity::Warning,
@@ -123,6 +130,38 @@ mod tests {
 
     fn create_test_document(content: &str) -> Document {
         Document::new(content.to_string(), PathBuf::from("test.md")).unwrap()
+    }
+
+    #[test]
+    fn test_md042_empty_url_documented_examples() {
+        let content = "Click [here]() for more information.\n\nSee the [documentation]().\n\n[Empty link]()\n\nJump [nowhere](#).\n";
+        let violations = MD042.check(&create_test_document(content)).unwrap();
+        let lines: Vec<usize> = violations.iter().map(|v| v.line).collect();
+        assert_eq!(lines, vec![1, 3, 5, 7]);
+        assert!(
+            violations
+                .iter()
+                .all(|v| v.message == "Found link with empty URL")
+        );
+    }
+
+    #[test]
+    fn test_md042_empty_text_and_url_reported_once() {
+        let violations = MD042.check(&create_test_document("See []().\n")).unwrap();
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].message, "Found empty link");
+    }
+
+    #[test]
+    fn test_md042_fragment_and_relative_urls_valid() {
+        let content =
+            "[Top](#top) and [chapter](chapter.md) and [ref][r].\n\n[r]: https://example.com\n";
+        assert!(
+            MD042
+                .check(&create_test_document(content))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

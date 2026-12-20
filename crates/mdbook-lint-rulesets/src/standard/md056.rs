@@ -27,7 +27,7 @@ use mdbook_lint_core::error::Result;
 use mdbook_lint_core::{
     Document, Violation,
     rule::{Rule, RuleCategory, RuleMetadata},
-    violation::{Fix, Position, Severity},
+    violation::{Fix, Severity},
 };
 
 /// MD056 - Table column count
@@ -45,124 +45,93 @@ impl MD056 {
         Self
     }
 
-    /// Count cells in a table row
-    fn count_cells<'a>(&self, node: &'a AstNode<'a>) -> usize {
-        let mut cell_count = 0;
-        for child in node.children() {
-            if matches!(child.data.borrow().value, NodeValue::TableCell) {
-                cell_count += 1;
-            }
+    /// Count the cells written on a table row's source line.
+    ///
+    /// comrak pads short rows and drops extra cells to the header width, so
+    /// the AST always reports the same count for every row. The count has to
+    /// come from the source. Leading and trailing pipes are optional, and a
+    /// pipe preceded by a backslash is cell content, as in GFM.
+    fn count_source_cells(line: &str) -> usize {
+        let trimmed = line.trim();
+        let mut content = trimmed.strip_prefix('|').unwrap_or(trimmed);
+        if let Some(inner) = content.strip_suffix('|')
+            && !inner.ends_with('\\')
+        {
+            content = inner;
         }
-        cell_count
+        1 + content
+            .match_indices('|')
+            .filter(|(pipe, _)| !content[..*pipe].ends_with('\\'))
+            .count()
     }
 
     /// Check table column consistency
-    fn check_table_columns<'a>(&self, ast: &'a AstNode<'a>) -> Vec<Violation> {
+    fn check_table_columns<'a>(&self, document: &Document, ast: &'a AstNode<'a>) -> Vec<Violation> {
         let mut violations = Vec::new();
-        self.traverse_for_tables(ast, &mut violations);
+        // comrak numbers lines after leading frontmatter as if the body began at line 1
+        let offset = document.frontmatter_ast_offset(ast);
+        self.traverse_for_tables(document, ast, offset, &mut violations);
         violations
     }
 
     /// Traverse AST to find tables
-    fn traverse_for_tables<'a>(&self, node: &'a AstNode<'a>, violations: &mut Vec<Violation>) {
+    fn traverse_for_tables<'a>(
+        &self,
+        document: &Document,
+        node: &'a AstNode<'a>,
+        offset: usize,
+        violations: &mut Vec<Violation>,
+    ) {
         if let NodeValue::Table(_) = &node.data.borrow().value {
-            self.check_table(node, violations);
+            self.check_table(document, node, offset, violations);
         }
 
         for child in node.children() {
-            self.traverse_for_tables(child, violations);
+            self.traverse_for_tables(document, child, offset, violations);
         }
     }
 
     /// Check a single table for column count consistency
-    fn check_table<'a>(&self, table_node: &'a AstNode<'a>, violations: &mut Vec<Violation>) {
+    fn check_table<'a>(
+        &self,
+        document: &Document,
+        table_node: &'a AstNode<'a>,
+        offset: usize,
+        violations: &mut Vec<Violation>,
+    ) {
+        // The header row comes first; the delimiter row is not a TableRow.
         let mut rows = Vec::new();
-        let mut expected_columns = None;
-
-        // Collect all rows
         for child in table_node.children() {
             if matches!(child.data.borrow().value, NodeValue::TableRow(..)) {
-                let cell_count = self.count_cells(child);
                 let pos = child.data.borrow().sourcepos;
-                let line = pos.start.line;
-                let column = pos.start.column;
-                rows.push((cell_count, line, column));
-
-                // Set expected column count from the first row (header)
-                if expected_columns.is_none() {
-                    expected_columns = Some(cell_count);
-                }
+                let line = pos.start.line + offset;
+                let Some(source) = document.lines.get(line - 1) else {
+                    continue;
+                };
+                rows.push((Self::count_source_cells(source), line, pos.start.column));
             }
         }
 
-        let expected = expected_columns.unwrap_or(0);
+        let Some(&(expected, _, _)) = rows.first() else {
+            return;
+        };
 
-        // Check each row against expected column count
-        for (i, (cell_count, line, column)) in rows.iter().enumerate() {
-            if *cell_count != expected {
-                let row_type = if i == 0 {
-                    "header row"
-                } else if i == 1 {
-                    "delimiter row"
-                } else {
-                    "data row"
-                };
-
-                let message = if *cell_count < expected {
-                    format!(
-                        "Table {} has {} cells, expected {} (missing {} cells)",
-                        row_type,
-                        cell_count,
-                        expected,
-                        expected - cell_count
-                    )
-                } else {
-                    format!(
-                        "Table {} has {} cells, expected {} (extra {} cells)",
-                        row_type,
-                        cell_count,
-                        expected,
-                        cell_count - expected
-                    )
-                };
-
-                // Create a simple fix by adding empty cells or trimming extras
-                // This is a basic implementation - a full fix would need to parse cells properly
-                let fix_description = if *cell_count < expected {
-                    format!(
-                        "Add {} empty cell(s) to match table structure",
-                        expected - cell_count
-                    )
-                } else {
-                    format!(
-                        "Remove {} extra cell(s) to match table structure",
-                        cell_count - expected
-                    )
-                };
-
-                // For now, just provide a placeholder fix that would need manual adjustment
-                // A full implementation would parse the cells and add/remove them properly
-                let fix = Fix {
-                    description: fix_description,
-                    replacement: None, // Would need complex cell parsing to fix properly
-                    start: Position {
-                        line: *line,
-                        column: *column,
-                    },
-                    end: Position {
-                        line: *line,
-                        column: *column,
-                    },
-                };
-
-                violations.push(self.create_violation_with_fix(
-                    message,
-                    *line,
-                    *column,
-                    Severity::Error,
-                    fix,
-                ));
+        for &(cell_count, line, column) in rows.iter().skip(1) {
+            if cell_count == expected {
+                continue;
             }
+            let message = if cell_count < expected {
+                format!(
+                    "Table data row has {cell_count} cells, expected {expected} (missing {} cells)",
+                    expected - cell_count
+                )
+            } else {
+                format!(
+                    "Table data row has {cell_count} cells, expected {expected} (extra {} cells)",
+                    cell_count - expected
+                )
+            };
+            violations.push(self.create_violation(message, line, column, Severity::Error));
         }
     }
 
@@ -308,7 +277,7 @@ impl Rule for MD056 {
         ast: Option<&'a AstNode<'a>>,
     ) -> Result<Vec<Violation>> {
         if let Some(ast) = ast {
-            let violations = self.check_table_columns(ast);
+            let violations = self.check_table_columns(document, ast);
             Ok(violations)
         } else {
             // Simplified regex-based fallback when no AST is available
@@ -322,6 +291,48 @@ mod tests {
     use super::*;
     use mdbook_lint_core::rule::Rule;
     use mdbook_lint_core::test_helpers::*;
+
+    fn lint_with_ast(content: &str) -> Vec<Violation> {
+        let document =
+            Document::new(content.to_string(), std::path::PathBuf::from("test.md")).unwrap();
+        let arena = comrak::Arena::new();
+        let ast = document.parse_ast(&arena);
+        MD056::new().check_with_ast(&document, Some(ast)).unwrap()
+    }
+
+    #[test]
+    fn test_ast_path_reports_short_and_long_rows() {
+        let content = "| Header 1 | Header 2 | Header 3 |\n|----------|----------|----------|\n| Cell 1   | Cell 2   |\n| Cell 1   | Cell 2   | Cell 3   | Cell 4 |\n";
+        let violations = lint_with_ast(content);
+        assert_eq!(violations.len(), 2, "{violations:?}");
+        assert_eq!(violations[0].line, 3);
+        assert!(violations[0].message.contains("missing 1 cells"));
+        assert_eq!(violations[1].line, 4);
+        assert!(violations[1].message.contains("extra 1 cells"));
+    }
+
+    #[test]
+    fn test_ast_path_accepts_consistent_tables() {
+        let content = "| a | b |\n|---|---|\n| 1 | 2 |\n\na | b\n--|--\n1 | 2\n\n| a \\| b | c |\n|---|---|\n| `x` | y |\n";
+        assert!(lint_with_ast(content).is_empty());
+    }
+
+    #[test]
+    fn test_ast_path_frontmatter_offset() {
+        let content = "---\ntitle: T\n---\n\n| a | b |\n|---|---|\n| 1 |\n";
+        let violations = lint_with_ast(content);
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].line, 7);
+    }
+
+    #[test]
+    fn test_count_source_cells() {
+        assert_eq!(MD056::count_source_cells("| a | b |"), 2);
+        assert_eq!(MD056::count_source_cells("a | b"), 2);
+        assert_eq!(MD056::count_source_cells("| a |"), 1);
+        assert_eq!(MD056::count_source_cells("| a \\| b |"), 1);
+        assert_eq!(MD056::count_source_cells("| a | b \\|"), 2);
+    }
 
     #[test]
     fn test_consistent_table() {
