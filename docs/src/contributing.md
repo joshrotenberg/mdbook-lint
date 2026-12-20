@@ -238,6 +238,21 @@ exposing every user to unstable output. Promote to `stable` in a later release.
 - Test configuration options (if applicable)
 - Test error conditions
 
+**Corpus fixtures**: every rule in the standard provider has at least one
+`fire` and one `clean` fixture under
+`crates/mdbook-lint-cli/tests/rule-corpus/<provider>/<RULE>/`. A new rule in
+that provider needs both, or `rule_corpus_test` fails and names the missing
+directory.
+
+- `fire/<name>.md` must report the rule when linted with only that rule
+  enabled.
+- `clean/<name>.md` must not report it.
+- A `<name>.toml` next to a fixture is passed as `--config`, for rules that
+  only fire with configuration.
+
+The fixtures run through the CLI, so they also cover provider registration,
+`--enable` and configuration loading.
+
 ## Configuration System
 
 ### Rule Configuration
