@@ -87,7 +87,7 @@ Rules for bold, italic, and other emphasis formatting.
 | MD053 | link-image-reference-definitions | Link and image reference definitions should be needed | ❌ |
 | MD054 | link-image-style | Link and image style | ❌ |
 | MD055 | table-pipe-style | Table pipe style | ❌ |
-| MD056 | table-column-count | Table column count | ❌ |
+| MD056 | table-column-count | Table column count | ✅ |
 | MD057 | table-rows | Table rows | ❌ |
 | MD058 | blanks-around-tables | Tables should be surrounded by blank lines | ❌ |
 | MD059 | table-alignment | Table alignment | ❌ |

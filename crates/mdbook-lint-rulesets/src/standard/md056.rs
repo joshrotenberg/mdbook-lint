@@ -33,6 +33,37 @@ use mdbook_lint_core::{
 /// MD056 - Table column count
 pub struct MD056;
 
+/// Characters comrak treats as padding around a table row. A trailing NBSP
+/// is cell content.
+const ROW_PADDING: [char; 4] = [' ', '\t', '\u{b}', '\u{c}'];
+
+/// Whether `content` has a CR that is not part of a CRLF pair.
+fn has_lone_cr(content: &str) -> bool {
+    let bytes = content.as_bytes();
+    bytes
+        .iter()
+        .enumerate()
+        .any(|(i, &b)| b == b'\r' && bytes.get(i + 1) != Some(&b'\n'))
+}
+
+/// Byte offset where a table row's own text starts on its source line.
+///
+/// comrak's row column skips list indentation and `>` markers, but inside a
+/// blockquote it can report the header's column for a later row that starts
+/// further left (`>   | A |` then `>|x|`). In a blockquote the row starts no
+/// later than just after the last `>` of the line's prefix.
+fn row_start(source: &str, column: usize) -> usize {
+    let mut start = column.saturating_sub(1).min(source.len());
+    let lead = source.len() - source.trim_start_matches([' ', '\t', '>']).len();
+    if let Some(last_marker) = source[..lead].rfind('>') {
+        start = start.min(last_marker + 1);
+    }
+    while !source.is_char_boundary(start) {
+        start -= 1;
+    }
+    start
+}
+
 impl Default for MD056 {
     fn default() -> Self {
         Self::new()
@@ -53,7 +84,7 @@ impl MD056 {
     /// pipe preceded by a backslash is cell content, as in GFM.
     fn count_source_cells(line: &str) -> usize {
         // Only ASCII space and tab are row padding; a trailing NBSP is content.
-        let trimmed = line.trim_matches([' ', '\t']);
+        let trimmed = line.trim_matches(ROW_PADDING);
         let mut content = trimmed.strip_prefix('|').unwrap_or(trimmed);
         if let Some(inner) = content.strip_suffix('|')
             && !inner.ends_with('\\')
@@ -69,6 +100,12 @@ impl MD056 {
     /// Check table column consistency
     fn check_table_columns<'a>(&self, document: &Document, ast: &'a AstNode<'a>) -> Vec<Violation> {
         let mut violations = Vec::new();
+        // comrak treats a lone CR as a line break, but `Document::lines` does
+        // not, so AST lines cannot be mapped to source lines. Rather than read
+        // and edit the wrong lines, skip such documents.
+        if has_lone_cr(&document.content) {
+            return violations;
+        }
         // comrak numbers lines after leading frontmatter as if the body began at line 1
         let offset = document.frontmatter_ast_offset(ast);
         self.traverse_for_tables(document, ast, offset, &mut violations);
@@ -111,17 +148,21 @@ impl MD056 {
                 let Some(source) = document.lines.get(line - 1) else {
                     continue;
                 };
-                let start = pos.start.column.saturating_sub(1);
-                let row = source.get(start..).unwrap_or(source);
-                rows.push((Self::count_source_cells(row), line, pos.start.column));
+                let start = row_start(source, pos.start.column);
+                rows.push((
+                    Self::count_source_cells(&source[start..]),
+                    line,
+                    pos.start.column,
+                    start,
+                ));
             }
         }
 
-        let Some(&(expected, _, _)) = rows.first() else {
+        let Some(&(expected, _, _, _)) = rows.first() else {
             return;
         };
 
-        for &(cell_count, line, column) in rows.iter().skip(1) {
+        for &(cell_count, line, column, start) in rows.iter().skip(1) {
             if cell_count == expected {
                 continue;
             }
@@ -140,7 +181,7 @@ impl MD056 {
             // Missing cells can be added empty. Extra cells hold content, so
             // removing them is left to the author.
             let fix = if cell_count < expected {
-                Self::pad_row_fix(document, source, line, column, expected - cell_count)
+                Self::pad_row_fix(document, source, line, start, expected - cell_count)
             } else {
                 None
             };
@@ -165,14 +206,14 @@ impl MD056 {
         document: &Document,
         source: &str,
         line: usize,
-        column: usize,
+        start: usize,
         missing: usize,
     ) -> Option<Fix> {
         if missing == 0 {
             return None;
         }
         let source = source.strip_suffix('\r').unwrap_or(source);
-        let row = source.get(column.saturating_sub(1)..)?;
+        let row = source.get(start..)?;
         let content = row.trim_end_matches([' ', '\t']);
         let has_trailing_pipe = content.len() > 1
             && content.ends_with('|')
@@ -315,6 +356,32 @@ mod tests {
     #[test]
     fn test_trailing_nbsp_is_a_cell() {
         assert_eq!(MD056::count_source_cells("| a | b |\u{a0}"), 3);
+    }
+
+    #[test]
+    fn test_blockquote_row_left_of_header() {
+        let content = ">   | A | B |\n>   |---|---|\n>|x|y|\n";
+        assert!(
+            lint_with_ast(content).is_empty(),
+            "{:?}",
+            lint_with_ast(content)
+        );
+        let short = ">   | A | B |\n>   |---|---|\n>|x|\n";
+        assert_eq!(lint_with_ast(short).len(), 1);
+    }
+
+    #[test]
+    fn test_lone_cr_documents_are_skipped() {
+        let content = "| a | b |\n|---|---|\n| 1 | 2 |\r| 3 |\n```\nx\n```\n";
+        assert!(lint_with_ast(content).is_empty());
+        assert!(!has_lone_cr("a\r\nb\n"));
+        assert!(has_lone_cr("a\rb"));
+    }
+
+    #[test]
+    fn test_form_feed_and_vertical_tab_are_padding() {
+        assert_eq!(MD056::count_source_cells("| a | b |\u{c}"), 2);
+        assert_eq!(MD056::count_source_cells("| a | b |\u{b}"), 2);
     }
 
     #[test]

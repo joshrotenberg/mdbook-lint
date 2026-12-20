@@ -128,7 +128,8 @@ impl MD043 {
 /// hash sequence (`## Usage ##`). `##*` is accepted as the level 2 wildcard.
 /// Patterns that are not ATX headings come back as `(None, pattern)`.
 fn split_atx_pattern(pattern: &str) -> (Option<usize>, &str) {
-    let trimmed = pattern.trim();
+    // ATX syntax only treats spaces and tabs as separators.
+    let trimmed = pattern.trim_matches([' ', '\t']);
     let hashes = trimmed.len() - trimmed.trim_start_matches('#').len();
     let rest = &trimmed[hashes..];
     if !(1..=6).contains(&hashes) {
@@ -140,7 +141,7 @@ fn split_atx_pattern(pattern: &str) -> (Option<usize>, &str) {
     if !(rest.is_empty() || rest.starts_with([' ', '\t'])) {
         return (None, trimmed);
     }
-    let text = rest.trim();
+    let text = rest.trim_matches([' ', '\t']);
     // A closing sequence is hashes preceded by a space, or the whole text.
     let without_closing = text.trim_end_matches('#');
     let text = if without_closing.is_empty() {
@@ -326,6 +327,11 @@ mod tests {
         assert_eq!(split_atx_pattern("Usage"), (None, "Usage"));
         assert_eq!(split_atx_pattern("#hashtag"), (None, "#hashtag"));
         assert_eq!(split_atx_pattern("####### Seven"), (None, "####### Seven"));
+        // NBSP is content, not an ATX separator
+        assert_eq!(
+            split_atx_pattern("## Usage\u{a0}#"),
+            (Some(2), "Usage\u{a0}#")
+        );
     }
 
     #[test]
