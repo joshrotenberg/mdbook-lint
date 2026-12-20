@@ -42,6 +42,8 @@ mdbook-lint.toml
 !crates/*/tests/fixtures/**/*.md
 !crates/*/tests/fixtures/**/*.json
 !crates/*/tests/fixtures/**/*.toml
+!crates/*/tests/rule-corpus/**/*.md
+!crates/*/tests/rule-corpus/**/*.toml
 
 # Keep documentation
 !docs/src/**/*.md
