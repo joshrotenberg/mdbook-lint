@@ -52,7 +52,8 @@ impl MD056 {
     /// come from the source. Leading and trailing pipes are optional, and a
     /// pipe preceded by a backslash is cell content, as in GFM.
     fn count_source_cells(line: &str) -> usize {
-        let trimmed = line.trim();
+        // Only ASCII space and tab are row padding; a trailing NBSP is content.
+        let trimmed = line.trim_matches([' ', '\t']);
         let mut content = trimmed.strip_prefix('|').unwrap_or(trimmed);
         if let Some(inner) = content.strip_suffix('|')
             && !inner.ends_with('\\')
@@ -100,6 +101,8 @@ impl MD056 {
         violations: &mut Vec<Violation>,
     ) {
         // The header row comes first; the delimiter row is not a TableRow.
+        // The row starts at its sourcepos column, after any list indentation
+        // or `>` prefix, which are not cells.
         let mut rows = Vec::new();
         for child in table_node.children() {
             if matches!(child.data.borrow().value, NodeValue::TableRow(..)) {
@@ -108,7 +111,9 @@ impl MD056 {
                 let Some(source) = document.lines.get(line - 1) else {
                     continue;
                 };
-                rows.push((Self::count_source_cells(source), line, pos.start.column));
+                let start = pos.start.column.saturating_sub(1);
+                let row = source.get(start..).unwrap_or(source);
+                rows.push((Self::count_source_cells(row), line, pos.start.column));
             }
         }
 
@@ -120,6 +125,7 @@ impl MD056 {
             if cell_count == expected {
                 continue;
             }
+            let source = &document.lines[line - 1];
             let message = if cell_count < expected {
                 format!(
                     "Table data row has {cell_count} cells, expected {expected} (missing {} cells)",
@@ -131,122 +137,62 @@ impl MD056 {
                     cell_count - expected
                 )
             };
-            violations.push(self.create_violation(message, line, column, Severity::Error));
-        }
-    }
-
-    /// Fallback method using manual parsing when no AST is available
-    fn check_tables_fallback(&self, document: &Document) -> Vec<Violation> {
-        let mut violations = Vec::new();
-        let mut in_table = false;
-        let mut expected_columns: Option<usize> = None;
-        let mut table_row_index = 0;
-
-        for (line_num, line) in document.content.lines().enumerate() {
-            if self.is_table_row(line) {
-                let cell_count = line.matches('|').count().saturating_sub(1);
-
-                if !in_table {
-                    // First row of table (header)
-                    expected_columns = Some(cell_count);
-                    in_table = true;
-                    table_row_index = 0;
-                } else if let Some(expected) = expected_columns
-                    && cell_count != expected
-                {
-                    let row_type = if table_row_index == 1 {
-                        "delimiter row"
-                    } else {
-                        "data row"
-                    };
-
-                    let message = if cell_count < expected {
-                        format!(
-                            "Table {} has {} cells, expected {} (missing {} cells)",
-                            row_type,
-                            cell_count,
-                            expected,
-                            expected - cell_count
-                        )
-                    } else {
-                        format!(
-                            "Table {} has {} cells, expected {} (extra {} cells)",
-                            row_type,
-                            cell_count,
-                            expected,
-                            cell_count - expected
-                        )
-                    };
-
-                    // Create a simple fix by suggesting to add/remove cells
-                    let fix_description = if cell_count < expected {
-                        format!(
-                            "Add {} empty cell(s) to match table structure",
-                            expected - cell_count
-                        )
-                    } else {
-                        format!(
-                            "Remove {} extra cell(s) to match table structure",
-                            cell_count - expected
-                        )
-                    };
-
-                    // For basic fix, add empty cells at the end or suggest removal
-                    let mut fixed_line = line.to_string();
-                    if cell_count < expected {
-                        // Add empty cells at the end
-                        let cells_to_add = expected - cell_count;
-                        for _ in 0..cells_to_add {
-                            // Remove trailing pipe if present, add cell, then re-add pipe
-                            let trimmed = fixed_line.trim();
-                            if trimmed.ends_with('|') {
-                                fixed_line = trimmed.trim_end_matches('|').to_string();
-                                fixed_line.push_str(" | |");
-                            } else {
-                                fixed_line.push_str(" |");
-                            }
-                        }
-                    }
-
-                    let fix = Fix::line_replacement(
-                        fix_description,
-                        fixed_line,
-                        line_num + 1,
-                        line,
-                        document.line_ending(line_num + 1),
-                    );
-
-                    violations.push(self.create_violation_with_fix(
-                        message,
-                        line_num + 1,
-                        1,
-                        Severity::Error,
-                        fix,
-                    ));
+            // Missing cells can be added empty. Extra cells hold content, so
+            // removing them is left to the author.
+            let fix = if cell_count < expected {
+                Self::pad_row_fix(document, source, line, column, expected - cell_count)
+            } else {
+                None
+            };
+            match fix {
+                Some(fix) => violations.push(self.create_violation_with_fix(
+                    message,
+                    line,
+                    column,
+                    Severity::Error,
+                    fix,
+                )),
+                None => {
+                    violations.push(self.create_violation(message, line, column, Severity::Error))
                 }
-                table_row_index += 1;
-            } else if in_table && line.trim().is_empty() {
-                // End of table
-                in_table = false;
-                expected_columns = None;
-                table_row_index = 0;
             }
         }
-
-        violations
     }
 
-    /// Check if a line is a table row without using regex
-    fn is_table_row(&self, line: &str) -> bool {
-        let trimmed = line.trim();
-
-        // Must start and end with pipe
-        if !trimmed.starts_with('|') || !trimmed.ends_with('|') {
-            return false;
+    /// Build a fix that appends `missing` empty cells to a row, before its
+    /// trailing pipe if it has one.
+    fn pad_row_fix(
+        document: &Document,
+        source: &str,
+        line: usize,
+        column: usize,
+        missing: usize,
+    ) -> Option<Fix> {
+        if missing == 0 {
+            return None;
         }
-
-        // Must have at least 2 pipes (start and end)
-        trimmed.matches('|').count() >= 2
+        let source = source.strip_suffix('\r').unwrap_or(source);
+        let row = source.get(column.saturating_sub(1)..)?;
+        let content = row.trim_end_matches([' ', '\t']);
+        let has_trailing_pipe = content.len() > 1
+            && content.ends_with('|')
+            && !content[..content.len() - 1].ends_with('\\');
+        let mut fixed = source[..source.len() - row.len() + content.len()].to_string();
+        // An empty last cell needs a closing pipe after it, so a row without
+        // one gains a trailing pipe.
+        let cells = if has_trailing_pipe {
+            missing
+        } else {
+            missing + 1
+        };
+        fixed.push_str(&" |".repeat(cells));
+        Some(Fix::line_replacement(
+            "Add empty cell(s) to match the header row",
+            fixed,
+            line,
+            source,
+            document.line_ending(line),
+        ))
     }
 }
 
@@ -276,12 +222,14 @@ impl Rule for MD056 {
         document: &Document,
         ast: Option<&'a AstNode<'a>>,
     ) -> Result<Vec<Violation>> {
-        if let Some(ast) = ast {
-            let violations = self.check_table_columns(document, ast);
-            Ok(violations)
-        } else {
-            // Simplified regex-based fallback when no AST is available
-            Ok(self.check_tables_fallback(document))
+        // Without an AST, parse one, so direct checks and the CLI agree.
+        match ast {
+            Some(ast) => Ok(self.check_table_columns(document, ast)),
+            None => {
+                let arena = comrak::Arena::new();
+                let ast = document.parse_ast(&arena);
+                Ok(self.check_table_columns(document, ast))
+            }
         }
     }
 }
@@ -323,6 +271,50 @@ mod tests {
         let violations = lint_with_ast(content);
         assert_eq!(violations.len(), 1);
         assert_eq!(violations[0].line, 7);
+    }
+
+    #[test]
+    fn test_mismatched_delimiter_is_not_a_table() {
+        // GFM requires the delimiter row to match the header, otherwise the
+        // lines are a paragraph, not a table.
+        let content = "| A | B | C |\n| - | - |\n| 1 | 2 | 3 |\n";
+        assert_no_violations(MD056::new(), content);
+    }
+
+    #[test]
+    fn test_tables_in_lists_and_blockquotes() {
+        let ok = "- Item\n\n  | a | b |\n  |---|---|\n  | 1 | 2 |\n\n> | a | b |\n> |---|---|\n> | 1 | 2 |\n";
+        assert!(lint_with_ast(ok).is_empty(), "{:?}", lint_with_ast(ok));
+
+        let short = "> | a | b |\n> |---|---|\n> | 1 |\n";
+        let violations = lint_with_ast(short);
+        assert_eq!(violations.len(), 1);
+        assert!(violations[0].message.contains("missing 1 cells"));
+    }
+
+    #[test]
+    fn test_pad_fix_without_outer_pipes() {
+        let content = "a | b | c\n--|--|--\n1 | 2\n";
+        let violations = lint_with_ast(content);
+        let (fixed, unfixed) =
+            mdbook_lint_core::LintEngine::new().apply_fixes(content, &violations);
+        assert!(unfixed.is_empty());
+        assert_eq!(fixed, "a | b | c\n--|--|--\n1 | 2 | |\n");
+        assert!(lint_with_ast(&fixed).is_empty());
+    }
+
+    #[test]
+    fn test_pad_fix_in_blockquote() {
+        let content = "> | a | b | c |\n> |---|---|---|\n> | 1 |\n";
+        let violations = lint_with_ast(content);
+        let (fixed, _) = mdbook_lint_core::LintEngine::new().apply_fixes(content, &violations);
+        assert_eq!(fixed, "> | a | b | c |\n> |---|---|---|\n> | 1 | | |\n");
+        assert!(lint_with_ast(&fixed).is_empty());
+    }
+
+    #[test]
+    fn test_trailing_nbsp_is_a_cell() {
+        assert_eq!(MD056::count_source_cells("| a | b |\u{a0}"), 3);
     }
 
     #[test]
@@ -369,19 +361,6 @@ mod tests {
         let violation = assert_single_violation(MD056::new(), content);
         assert_eq!(violation.line, 4);
         assert!(violation.message.contains("extra 1 cells"));
-    }
-
-    #[test]
-    fn test_delimiter_row_mismatch() {
-        let content = r#"| Header | Header |
-| ------ |
-| Cell   | Cell   |
-"#;
-
-        let violation = assert_single_violation(MD056::new(), content);
-        assert_eq!(violation.line, 2);
-        assert!(violation.message.contains("delimiter row"));
-        assert!(violation.message.contains("missing 1 cells"));
     }
 
     #[test]
@@ -453,7 +432,7 @@ mod tests {
         use std::path::PathBuf;
         let document = Document::new(content.to_string(), PathBuf::from("test.md")).unwrap();
         let rule = MD056::new();
-        let violations = rule.check_tables_fallback(&document);
+        let violations = rule.check(&document).unwrap();
 
         assert_eq!(violations.len(), 1);
         let violations = assert_violation_count(rule, content, 1);
@@ -471,7 +450,7 @@ mod tests {
 "#;
 
         let rule = MD056::new();
-        let violations = rule.check_tables_fallback(&create_document(content));
+        let violations = rule.check(&create_document(content)).unwrap();
         assert_eq!(violations.len(), 1);
         assert_eq!(violations[0].line, 4);
         assert!(violations[0].message.contains("missing 1 cells"));
@@ -554,18 +533,6 @@ mod tests {
     }
 
     #[test]
-    fn test_delimiter_row_variations() {
-        let content = r#"| Header1 | Header2 | Header3 |
-|---------|---------|
-| Cell    | Cell    | Cell    |
-"#;
-
-        let violation = assert_single_violation(MD056::new(), content);
-        assert_eq!(violation.line, 2);
-        assert!(violation.message.contains("missing 1 cells"));
-    }
-
-    #[test]
     fn test_no_tables_in_document() {
         let content = r#"# Heading
 
@@ -591,21 +558,6 @@ More text after the table.
 "#;
 
         assert_no_violations(MD056::new(), content);
-    }
-
-    #[test]
-    fn test_multiple_delimiter_issues() {
-        let content = r#"| A | B | C |
-| - | - |
-| 1 | 2 | 3 |
-| 4 | 5 |
-"#;
-
-        let violations = assert_violation_count(MD056::new(), content, 2);
-        assert_eq!(violations[0].line, 2);
-        assert!(violations[0].message.contains("missing 1 cells"));
-        assert_eq!(violations[1].line, 4);
-        assert!(violations[1].message.contains("missing 1 cells"));
     }
 
     #[test]
@@ -658,32 +610,6 @@ More text after the table.
 "#;
 
         assert_no_violations(MD056::new(), content);
-    }
-
-    #[test]
-    fn test_malformed_table_detection() {
-        // Test tables without proper delimiters
-        let content = r#"Not a table line
-| Header | Header |
-Not a table line
-| Cell   |
-"#;
-
-        let violation = assert_single_violation(MD056::new(), content);
-        assert!(violation.message.contains("missing 1 cells"));
-    }
-
-    #[test]
-    fn test_header_row_edge_cases() {
-        // Test when header row has wrong column count
-        let content = r#"| Too | Many | Headers | Here |
-| --- | --- |
-| One | Two |
-"#;
-
-        let violations = assert_violation_count(MD056::new(), content, 2);
-        assert_eq!(violations[0].line, 2);
-        assert!(violations[0].message.contains("delimiter row"));
     }
 
     #[test]
@@ -756,7 +682,7 @@ Not a table anymore
 | Cell   |
 "#;
 
-        let violations = rule.check_tables_fallback(&create_document(content));
+        let violations = rule.check(&create_document(content)).unwrap();
         // Test passes if parsing completes without panic
         let _ = violations;
     }
@@ -777,7 +703,7 @@ Back to regular text
 | Cell    | Cell  |
 "#;
 
-        let violations = rule.check_tables_fallback(&create_document(content));
+        let violations = rule.check(&create_document(content)).unwrap();
         assert_eq!(violations.len(), 1);
         assert!(violations[0].message.contains("missing 1 cells"));
     }
@@ -850,14 +776,13 @@ Back to regular text
         assert!(violations[0].message.contains("missing 1 cells"));
         assert!(violations[0].fix.is_some());
 
-        let fix = violations[0].fix.as_ref().unwrap();
-        assert!(fix.description.contains("Add 1 empty cell"));
-        // The fix should add an empty cell
-        if let Some(replacement) = &fix.replacement {
-            // The actual cell content might vary, just check structure
-            assert!(replacement.contains("|"));
-            assert!(replacement.trim().ends_with("|"));
-        }
+        let (fixed, unfixed) =
+            mdbook_lint_core::LintEngine::new().apply_fixes(content, &violations);
+        assert!(unfixed.is_empty());
+        assert_eq!(
+            fixed,
+            "| Header 1 | Header 2 | Header 3 |\n| --------- | --------- | --------- |\n| Cell 1    | Cell 2    | |\n"
+        );
     }
 
     #[test]
@@ -874,10 +799,8 @@ Back to regular text
 
         assert_eq!(violations.len(), 1);
         assert!(violations[0].message.contains("extra 2 cells"));
-        assert!(violations[0].fix.is_some());
-
-        let fix = violations[0].fix.as_ref().unwrap();
-        assert!(fix.description.contains("Remove 2 extra cell"));
+        // Extra cells hold content, so they are not removed automatically.
+        assert!(violations[0].fix.is_none());
     }
 
     #[test]

@@ -14,6 +14,8 @@ use mdbook_lint_core::{
 pub struct MD043 {
     /// Required heading patterns
     headings: Vec<String>,
+    /// Compare heading text case-sensitively
+    match_case: bool,
 }
 
 impl MD043 {
@@ -21,20 +23,28 @@ impl MD043 {
     pub fn new() -> Self {
         Self {
             headings: Vec::new(), // No required structure by default
+            match_case: false,
         }
     }
 
     /// Create a new MD043 rule with required heading structure
     #[allow(dead_code)]
     pub fn with_headings(headings: Vec<String>) -> Self {
-        Self { headings }
+        Self {
+            headings,
+            match_case: false,
+        }
     }
 
     /// Create MD043 from configuration
     pub fn from_config(config: &toml::Value) -> Self {
         let mut rule = Self::new();
 
-        if let Some(headings_value) = config.get("headings")
+        // `required_headings` and `headers` are documented alternative names.
+        let headings_value = ["headings", "required_headings", "headers"]
+            .iter()
+            .find_map(|key| config.get(*key));
+        if let Some(headings_value) = headings_value
             && let Some(headings_array) = headings_value.as_array()
         {
             rule.headings = headings_array
@@ -42,6 +52,10 @@ impl MD043 {
                 .filter_map(|v| v.as_str())
                 .map(|s| s.to_string())
                 .collect();
+        }
+
+        if let Some(match_case) = config.get("match_case").and_then(|v| v.as_bool()) {
+            rule.match_case = match_case;
         }
 
         rule
@@ -78,11 +92,21 @@ impl MD043 {
     ///
     /// A pattern written as an ATX heading (`## Usage`) must match both the
     /// level and the text. A bare pattern (`Usage`) matches the text at any
-    /// level. Text comparison is case-insensitive.
+    /// level. A text of `*` matches any heading at that position (`*`, `# *`,
+    /// `##*`). Text comparison is case-insensitive unless `match_case` is set.
     fn matches_pattern(&self, heading_text: &str, level: usize, pattern: &str) -> bool {
         let (pattern_level, pattern_text) = split_atx_pattern(pattern);
-        pattern_level.is_none_or(|required| required == level)
-            && heading_text.trim().to_lowercase() == pattern_text.trim().to_lowercase()
+        if !pattern_level.is_none_or(|required| required == level) {
+            return false;
+        }
+        let pattern_text = pattern_text.trim();
+        let heading_text = heading_text.trim();
+        pattern_text == "*"
+            || if self.match_case {
+                heading_text == pattern_text
+            } else {
+                heading_text.to_lowercase() == pattern_text.to_lowercase()
+            }
     }
 
     /// Walk AST and collect headings, then validate structure
@@ -100,17 +124,33 @@ impl MD043 {
     }
 }
 
-/// Split `## Usage` into `(Some(2), "Usage")`. Patterns that are not ATX
-/// headings come back as `(None, pattern)`.
+/// Split `## Usage` into `(Some(2), "Usage")`, dropping an optional closing
+/// hash sequence (`## Usage ##`). `##*` is accepted as the level 2 wildcard.
+/// Patterns that are not ATX headings come back as `(None, pattern)`.
 fn split_atx_pattern(pattern: &str) -> (Option<usize>, &str) {
     let trimmed = pattern.trim();
     let hashes = trimmed.len() - trimmed.trim_start_matches('#').len();
     let rest = &trimmed[hashes..];
-    if (1..=6).contains(&hashes) && (rest.is_empty() || rest.starts_with([' ', '\t'])) {
-        (Some(hashes), rest.trim())
-    } else {
-        (None, trimmed)
+    if !(1..=6).contains(&hashes) {
+        return (None, trimmed);
     }
+    if rest == "*" {
+        return (Some(hashes), rest);
+    }
+    if !(rest.is_empty() || rest.starts_with([' ', '\t'])) {
+        return (None, trimmed);
+    }
+    let text = rest.trim();
+    // A closing sequence is hashes preceded by a space, or the whole text.
+    let without_closing = text.trim_end_matches('#');
+    let text = if without_closing.is_empty() {
+        ""
+    } else if without_closing.ends_with([' ', '\t']) {
+        without_closing.trim_end()
+    } else {
+        text
+    };
+    (Some(hashes), text)
 }
 
 impl Default for MD043 {
@@ -224,6 +264,60 @@ mod tests {
         let violations = rule.check(&doc).unwrap();
         assert_eq!(violations.len(), 1);
         assert_eq!(violations[0].line, 7);
+    }
+
+    #[test]
+    fn test_md043_wildcards() {
+        let rule = MD043::with_headings(vec![
+            "# *".to_string(),
+            "## Introduction".to_string(),
+            "##*".to_string(),
+            "*".to_string(),
+        ]);
+        let ok = create_test_document("# Anything\n\n## Introduction\n\n## Else\n\n### Deep\n");
+        assert!(rule.check(&ok).unwrap().is_empty());
+
+        let wrong_level =
+            create_test_document("## Anything\n\n## Introduction\n\n## Else\n\n# Top\n");
+        let violations = rule.check(&wrong_level).unwrap();
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].line, 1);
+    }
+
+    #[test]
+    fn test_md043_match_case() {
+        let doc = create_test_document("# title\n");
+        let config: toml::Value = toml::from_str("headings = [\"# Title\"]").unwrap();
+        assert!(MD043::from_config(&config).check(&doc).unwrap().is_empty());
+
+        let config: toml::Value =
+            toml::from_str("headings = [\"# Title\"]\nmatch_case = true").unwrap();
+        assert_eq!(MD043::from_config(&config).check(&doc).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_md043_alternative_config_names() {
+        let doc = create_test_document("# Other\n");
+        for key in ["headings", "required_headings", "headers"] {
+            let config: toml::Value = toml::from_str(&format!("{key} = [\"# Title\"]")).unwrap();
+            assert_eq!(
+                MD043::from_config(&config).check(&doc).unwrap().len(),
+                1,
+                "{key} should configure the rule"
+            );
+        }
+    }
+
+    #[test]
+    fn test_md043_closing_hashes_in_pattern() {
+        let rule = MD043::with_headings(vec!["## Usage ##".to_string()]);
+        assert!(
+            rule.check(&create_test_document("## Usage ##\n"))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(split_atx_pattern("## C#"), (Some(2), "C#"));
+        assert_eq!(split_atx_pattern("## ##"), (Some(2), ""));
     }
 
     #[test]
