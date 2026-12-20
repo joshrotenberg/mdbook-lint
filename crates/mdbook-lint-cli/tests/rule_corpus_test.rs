@@ -27,7 +27,8 @@
 //!
 //! Fixtures whose documented behavior the CLI does not produce are listed in
 //! `KNOWN_FAILURES` with the exact problem, and asserted by equality. They do
-//! not count as coverage. The list may only shrink.
+//! not count as coverage. A rule and kind left with no passing fixture is
+//! listed in `KNOWN_COVERAGE_GAPS`. Both lists may only shrink.
 
 mod common;
 
@@ -49,6 +50,11 @@ const KNOWN_FAILURES: &[(&str, &str)] = &[
     ("MD043/clean/required-headings", "rule fired 2 time(s)"),
     ("MD056/fire/extra-cell", "rule did not fire"),
 ];
+
+/// `provider/RULE/kind` entries with no passing fixture, because every
+/// fixture for them is in `KNOWN_FAILURES`. Asserted by equality, so removing
+/// a working fixture elsewhere fails the test. May only shrink.
+const KNOWN_COVERAGE_GAPS: &[&str] = &["standard/MD056/fire"];
 
 /// Subdirectories a rule directory may contain.
 const KINDS: &[&str] = &["fire", "clean"];
@@ -310,28 +316,19 @@ fn complete_providers_cover_every_rule() {
         }
     }
 
-    // Gaps left only because every fixture for that rule and kind is a known
-    // failure. These close as the known failures are fixed.
-    let expected: BTreeSet<String> = COMPLETE_PROVIDERS
-        .iter()
-        .flat_map(|provider| {
-            fixtures(provider)
-                .into_iter()
-                .filter(|f| KNOWN_FAILURES.iter().any(|(key, _)| *key == f.key()))
-                .map(move |f| format!("{provider}/{}/{}", f.rule, f.kind))
-        })
-        .filter(|gap| missing.contains(gap))
-        .collect();
-    let unexplained: Vec<&String> = missing.iter().filter(|m| !expected.contains(*m)).collect();
+    let missing: BTreeSet<&str> = missing.iter().map(String::as_str).collect();
+    let known: BTreeSet<&str> = KNOWN_COVERAGE_GAPS.iter().copied().collect();
+    let unexplained: Vec<&str> = missing.difference(&known).copied().collect();
+    let closed: Vec<&str> = known.difference(&missing).copied().collect();
 
     assert!(
         unexplained.is_empty(),
         "rules without corpus fixtures (add a .md file under tests/rule-corpus/):\n  {}",
-        unexplained
-            .iter()
-            .map(|s| s.as_str())
-            .collect::<Vec<_>>()
-            .join("\n  ")
+        unexplained.join("\n  ")
+    );
+    assert!(
+        closed.is_empty(),
+        "these gaps are covered now and must be removed from KNOWN_COVERAGE_GAPS: {closed:?}"
     );
 }
 
