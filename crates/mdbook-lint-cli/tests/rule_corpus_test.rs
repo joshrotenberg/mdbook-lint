@@ -3,9 +3,11 @@
 //! Layout: `tests/rule-corpus/<provider>/<RULE>/{fire,clean}/<name>.md`. An
 //! optional `<name>.toml` next to a fixture is passed as `--config`.
 //!
-//! Each fixture is copied into a fresh temporary directory, so no repository
-//! configuration is discovered, and linted with
-//! `mdbook-lint lint --output json --enable <RULE>`:
+//! Each fixture is copied into a fresh temporary directory and linted with
+//! `mdbook-lint lint --output json --enable <RULE> --config rule.toml`, where
+//! `rule.toml` is the sidecar or an empty file, so no other config is
+//! discovered. A run with unexpected stderr output, an exit status that
+//! disagrees with `has_errors`, or a malformed report fails outright. Then:
 //!
 //! - a `fire` fixture must report the rule at least once;
 //! - a `clean` fixture must not report it;
@@ -23,8 +25,9 @@
 //!
 //! ## Known gaps
 //!
-//! Rules whose documented behavior the CLI does not produce are listed in
-//! `KNOWN_FAILURES` and asserted by equality. The list may only shrink.
+//! Fixtures whose documented behavior the CLI does not produce are listed in
+//! `KNOWN_FAILURES` with the exact problem, and asserted by equality. They do
+//! not count as coverage. The list may only shrink.
 
 mod common;
 
@@ -38,13 +41,17 @@ use tempfile::TempDir;
 /// Providers whose every rule must have fire and clean fixtures.
 const COMPLETE_PROVIDERS: &[&str] = &["standard"];
 
-/// Fixtures that do not yet behave as documented, as `RULE/kind/name`.
-/// Tracked by #549. May only shrink.
-const KNOWN_FAILURES: &[&str] = &[
-    "MD042/fire/empty-link",
-    "MD043/clean/required-headings",
-    "MD056/fire/extra-cell",
+/// Fixtures that do not yet behave as documented: `RULE/kind/name` and the
+/// exact problem the runner reports. A known failure that starts failing a
+/// different way fails the test. Tracked by #549. May only shrink.
+const KNOWN_FAILURES: &[(&str, &str)] = &[
+    ("MD042/fire/empty-link", "rule did not fire"),
+    ("MD043/clean/required-headings", "rule fired 2 time(s)"),
+    ("MD056/fire/extra-cell", "rule did not fire"),
 ];
+
+/// Subdirectories a rule directory may contain.
+const KINDS: &[&str] = &["fire", "clean"];
 
 fn corpus_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/rule-corpus")
@@ -102,13 +109,20 @@ impl Fixture {
     }
 }
 
+/// Entries of `dir`, sorted. A directory that is missing reads as empty; any
+/// other read error fails the test rather than skipping fixtures.
 fn read_dir_sorted(dir: &Path) -> Vec<PathBuf> {
     let mut entries: Vec<PathBuf> = match std::fs::read_dir(dir) {
         Ok(entries) => entries.map(|e| e.unwrap().path()).collect(),
-        Err(_) => Vec::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => panic!("cannot read {}: {e}", dir.display()),
     };
     entries.sort();
     entries
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().unwrap().to_string_lossy().to_string()
 }
 
 /// Every fixture under `provider`, in path order.
@@ -118,14 +132,14 @@ fn fixtures(provider: &str) -> Vec<Fixture> {
         if !rule_dir.is_dir() {
             continue;
         }
-        let rule = rule_dir.file_name().unwrap().to_string_lossy().to_string();
-        for kind in ["fire", "clean"] {
+        let rule = file_name(&rule_dir);
+        for kind in KINDS {
             for path in read_dir_sorted(&rule_dir.join(kind)) {
                 if path.extension().is_some_and(|e| e == "md") {
                     let config = path.with_extension("toml");
                     found.push(Fixture {
                         rule: rule.clone(),
-                        kind: kind.to_string(),
+                        kind: (*kind).to_string(),
                         name: path.file_stem().unwrap().to_string_lossy().to_string(),
                         config: config.exists().then_some(config),
                         markdown: path,
@@ -138,6 +152,11 @@ fn fixtures(provider: &str) -> Vec<Fixture> {
 }
 
 /// Lint one fixture through the CLI and return the rule IDs it reported.
+///
+/// Panics unless the run is well formed: no stderr output (a file that cannot
+/// be read is reported there with exit status 0), an exit status that agrees
+/// with `has_errors`, and a JSON report whose per-file violations add up to
+/// `total_violations`.
 fn reported_rules(fixture: &Fixture) -> Vec<String> {
     let dir = TempDir::new().unwrap();
     // A Windows checkout may convert fixtures to CRLF; lint the bytes as
@@ -147,33 +166,70 @@ fn reported_rules(fixture: &Fixture) -> Vec<String> {
         .replace("\r\n", "\n");
     std::fs::write(dir.path().join("doc.md"), markdown).unwrap();
 
-    let mut command = cli_command();
-    command
+    // Always pass a config file, so no parent directory's config is
+    // discovered. Fixtures without a sidecar get an empty one.
+    let config = match &fixture.config {
+        Some(path) => std::fs::read_to_string(path).unwrap(),
+        None => String::new(),
+    };
+    std::fs::write(dir.path().join("rule.toml"), config).unwrap();
+
+    let output = cli_command()
         .current_dir(dir.path())
-        .args(["lint", "--output", "json", "--enable", &fixture.rule]);
-    if let Some(config) = &fixture.config {
-        std::fs::copy(config, dir.path().join("rule.toml")).unwrap();
-        command.args(["--config", "rule.toml"]);
-    }
-    command.arg("doc.md");
-
-    let output = command.output().expect("CLI runs");
+        .args(["lint", "--output", "json", "--enable", &fixture.rule])
+        .args(["--config", "rule.toml", "doc.md"])
+        .output()
+        .expect("CLI runs");
+    let key = fixture.key();
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
-        panic!(
-            "{}: CLI did not print JSON ({e})\nstdout: {stdout}\nstderr: {}",
-            fixture.key(),
-            String::from_utf8_lossy(&output.stderr)
-        )
-    });
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // The only stderr output allowed is the notice for a deprecated target rule.
+    let deprecation = format!("Warning: Rule {} is deprecated", fixture.rule);
+    let unexpected: Vec<&str> = stderr
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !line.starts_with(&deprecation))
+        .collect();
+    assert!(
+        unexpected.is_empty(),
+        "{key}: CLI wrote to stderr: {stderr}"
+    );
 
-    json["files"]
+    let json: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("{key}: CLI did not print JSON ({e})\nstdout: {stdout}"));
+    let files = json["files"]
         .as_array()
-        .into_iter()
-        .flatten()
-        .flat_map(|file| file["violations"].as_array().into_iter().flatten())
-        .filter_map(|v| v["rule_id"].as_str().map(str::to_string))
-        .collect()
+        .unwrap_or_else(|| panic!("{key}: report has no files array: {stdout}"));
+    let total = json["total_violations"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("{key}: report has no total_violations: {stdout}"));
+    let has_errors = json["has_errors"]
+        .as_bool()
+        .unwrap_or_else(|| panic!("{key}: report has no has_errors: {stdout}"));
+
+    let mut reported = Vec::new();
+    for file in files {
+        assert_eq!(file["file"], "doc.md", "{key}: report names another file");
+        let violations = file["violations"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{key}: file entry has no violations array"));
+        for violation in violations {
+            let id = violation["rule_id"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{key}: violation without rule_id"));
+            reported.push(id.to_string());
+        }
+    }
+    assert_eq!(
+        reported.len() as u64,
+        total,
+        "{key}: total_violations disagrees with the listed violations"
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(i32::from(has_errors)),
+        "{key}: exit status does not match has_errors"
+    );
+    reported
 }
 
 #[test]
@@ -205,10 +261,13 @@ fn every_fixture_behaves_as_its_directory_says() {
 
     assert!(seen > 0, "no fixtures found under {:?}", corpus_root());
 
-    let known: BTreeSet<String> = KNOWN_FAILURES.iter().map(|s| s.to_string()).collect();
+    let known: BTreeMap<String, String> = KNOWN_FAILURES
+        .iter()
+        .map(|(key, problem)| (key.to_string(), problem.to_string()))
+        .collect();
     let new: Vec<String> = failures
         .iter()
-        .filter(|(key, _)| !known.contains(*key))
+        .filter(|(key, problem)| known.get(*key) != Some(*problem))
         .map(|(key, problem)| format!("{key}: {problem}"))
         .collect();
     assert!(
@@ -218,7 +277,7 @@ fn every_fixture_behaves_as_its_directory_says() {
     );
 
     let fixed: Vec<&String> = known
-        .iter()
+        .keys()
         .filter(|key| !failures.contains_key(*key))
         .collect();
     assert!(
@@ -236,20 +295,43 @@ fn complete_providers_cover_every_rule() {
         let registered = rules
             .get(provider)
             .unwrap_or_else(|| panic!("unknown provider {provider}"));
-        let present = fixtures(provider);
+        // A fixture listed in KNOWN_FAILURES does not show the rule working,
+        // so it does not count as coverage.
+        let present: Vec<Fixture> = fixtures(provider)
+            .into_iter()
+            .filter(|f| !KNOWN_FAILURES.iter().any(|(key, _)| *key == f.key()))
+            .collect();
         for rule in registered {
-            for kind in ["fire", "clean"] {
-                if !present.iter().any(|f| &f.rule == rule && f.kind == kind) {
+            for kind in KINDS {
+                if !present.iter().any(|f| &f.rule == rule && f.kind == *kind) {
                     missing.push(format!("{provider}/{rule}/{kind}"));
                 }
             }
         }
     }
 
+    // Gaps left only because every fixture for that rule and kind is a known
+    // failure. These close as the known failures are fixed.
+    let expected: BTreeSet<String> = COMPLETE_PROVIDERS
+        .iter()
+        .flat_map(|provider| {
+            fixtures(provider)
+                .into_iter()
+                .filter(|f| KNOWN_FAILURES.iter().any(|(key, _)| *key == f.key()))
+                .map(move |f| format!("{provider}/{}/{}", f.rule, f.kind))
+        })
+        .filter(|gap| missing.contains(gap))
+        .collect();
+    let unexplained: Vec<&String> = missing.iter().filter(|m| !expected.contains(*m)).collect();
+
     assert!(
-        missing.is_empty(),
+        unexplained.is_empty(),
         "rules without corpus fixtures (add a .md file under tests/rule-corpus/):\n  {}",
-        missing.join("\n  ")
+        unexplained
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join("\n  ")
     );
 }
 
@@ -259,21 +341,40 @@ fn corpus_directories_name_registered_rules() {
     let mut unknown = Vec::new();
 
     for dir in read_dir_sorted(&corpus_root()) {
-        let provider = dir.file_name().unwrap().to_string_lossy().to_string();
+        let provider = file_name(&dir);
         let Some(registered) = rules.get(provider.as_str()) else {
             unknown.push(provider);
             continue;
         };
         for rule_dir in read_dir_sorted(&dir) {
-            let rule = rule_dir.file_name().unwrap().to_string_lossy().to_string();
+            let rule = file_name(&rule_dir);
             if !registered.contains(&rule) {
                 unknown.push(format!("{provider}/{rule}"));
+            }
+            // Anything other than fire/ and clean/ would be skipped silently.
+            for kind_dir in read_dir_sorted(&rule_dir) {
+                let kind = file_name(&kind_dir);
+                if !kind_dir.is_dir() || !KINDS.contains(&kind.as_str()) {
+                    unknown.push(format!("{provider}/{rule}/{kind}"));
+                    continue;
+                }
+                for file in read_dir_sorted(&kind_dir) {
+                    let ok = match file.extension().and_then(|e| e.to_str()) {
+                        Some("md") => true,
+                        Some("toml") => file.with_extension("md").exists(),
+                        _ => false,
+                    };
+                    if !ok {
+                        unknown.push(format!("{provider}/{rule}/{kind}/{}", file_name(&file)));
+                    }
+                }
             }
         }
     }
 
     assert!(
         unknown.is_empty(),
-        "corpus directories that match no registered provider or rule: {unknown:?}"
+        "corpus entries that are not a registered provider, a registered rule, \
+         fire/ or clean/, or a fixture (.md, or .toml next to one): {unknown:?}"
     );
 }
